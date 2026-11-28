@@ -1,17 +1,23 @@
-//! 100% pure-Rust spatial swipe-to-type (glide typing) decoder.
-//! Matches a drawn finger trajectory across QWERTY key centers against both
-//! the user's learned `LocalDict` words and the bundled offline `COMMON_WORDS`.
+//! Pure-Rust SHARK²-inspired dual-channel swipe-to-type (glide typing) decoder.
+//! Compares the user's resampled finger trajectory against each candidate word's
+//! ideal keyboard polyline across:
+//!   1. Endpoint proximity (first & last letter centers)
+//!   2. Location channel (windowed point-to-point distance on 24 resampled points)
+//!   3. Shape / direction channel (cosine similarity of segment tangents)
+//!   4. Path-length ratio (prevents short words matching long zig-zag swipes)
+//!   5. Personal frequency boost from `LocalDict` + offline `COMMON_WORDS` rank.
 
 use crate::common_words::COMMON_WORDS;
 use crate::dict::LocalDict;
 use crate::layout::{KeyAction, KeyLayout};
 
+const SAMPLES: usize = 24;
+
 /// Decode top 3 candidate words for a finger glide trajectory on `layout`.
 pub fn decode(layout: &KeyLayout, path: &[(f32, f32)], dict: &LocalDict) -> Vec<String> {
-    if path.len() < 3 {
+    if path.len() < 2 {
         return Vec::new();
     }
-    // Build a..z key center lookup table + average key width.
     let mut centers = [(0.0f32, 0.0f32, false); 26];
     let mut kw_sum = 0.0f32;
     let mut kw_cnt = 0.0f32;
@@ -33,79 +39,94 @@ pub fn decode(layout: &KeyLayout, path: &[(f32, f32)], dict: &LocalDict) -> Vec<
     }
     let unit = (kw_sum / kw_cnt).max(16.0);
 
-    // Resample path to ~28 evenly spaced points for fast, resolution-independent scoring.
-    let sampled = resample(path, 28);
-    let start = sampled[0];
-    let end = *sampled.last().unwrap();
+    let user_len = poly_len(path);
+    if user_len < unit * 0.5 {
+        return Vec::new();
+    }
+    let user_pts = resample(path, SAMPLES);
+    let user_dirs = tangents(&user_pts);
+    let start = user_pts[0];
+    let end = user_pts[SAMPLES - 1];
+    let max_end_dist = unit * 1.55;
 
-    // Candidate pool: user's personal words (higher weight) + offline common words.
     let mut best: Vec<(String, f32)> = Vec::new();
-    let max_endpoint_dist = unit * 1.65;
 
     let mut score_word = |word: &str, freq_bonus: f32| {
-        let bytes: Vec<usize> = word
-            .bytes()
-            .filter(|b| b.is_ascii_lowercase())
-            .map(|b| (b - b'a') as usize)
-            .collect();
-        if bytes.len() < 2 {
-            return;
-        }
-        let first = centers[bytes[0]];
-        let last = centers[*bytes.last().unwrap()];
-        if !first.2 || !last.2 {
-            return;
-        }
-        let d_start = dist(start, (first.0, first.1));
-        let d_end = dist(end, (last.0, last.1));
-        if d_start > max_endpoint_dist || d_end > max_endpoint_dist {
-            return;
-        }
-
-        // Deduplicate consecutive identical letters (e.g. "hello" -> h-e-l-o on the path)
-        // because a finger doesn't lift between double letters during a glide.
-        let mut seq: Vec<usize> = Vec::with_capacity(bytes.len());
-        for &b in &bytes {
-            if seq.last() != Some(&b) {
-                seq.push(b);
-            }
-        }
-
-        // Dynamic programming alignment of `seq` letters onto `sampled` path points.
-        // Monotonic cursor along `sampled` finding the closest point for each letter.
-        let n = sampled.len();
-        let m = seq.len();
-        let mut cursor = 0usize;
-        let mut total_err = d_start * 1.4 + d_end * 1.4;
-        for (li, &letter) in seq.iter().enumerate() {
-            let c = centers[letter];
-            if !c.2 {
-                return;
-            }
-            // Look ahead along the path, keeping room for remaining letters.
-            let max_i = n.saturating_sub(1);
-            let mut best_d = f32::MAX;
-            let mut best_i = cursor;
-            let search_end = if li + 1 == m { max_i } else { (cursor + (n / m.max(1)) + 8).min(max_i) };
-            for i in cursor..=search_end {
-                let d = dist(sampled[i], (c.0, c.1));
-                if d < best_d {
-                    best_d = d;
-                    best_i = i;
+        let mut pts_raw: Vec<(f32, f32)> = Vec::with_capacity(word.len());
+        for b in word.bytes() {
+            let bl = b.to_ascii_lowercase();
+            if bl.is_ascii_lowercase() {
+                let c = centers[(bl - b'a') as usize];
+                if !c.2 {
+                    return;
+                }
+                let pt = (c.0, c.1);
+                if pts_raw.last() != Some(&pt) {
+                    pts_raw.push(pt);
                 }
             }
-            if best_d > unit * 2.1 {
-                return;
-            }
-            total_err += best_d;
-            cursor = best_i;
+        }
+        if pts_raw.len() < 2 {
+            return;
         }
 
-        // Penalize leftover unconsumed path after matching the final letter.
-        let leftover = (n - 1 - cursor) as f32 / n as f32;
-        let avg_err = (total_err / (m as f32 + 2.8)) / unit;
-        let score = avg_err + leftover * 0.45 - freq_bonus;
-        if score < 1.35 {
+        let d_start = dist(start, pts_raw[0]);
+        let d_end = dist(end, *pts_raw.last().unwrap());
+        if d_start > max_end_dist || d_end > max_end_dist {
+            return;
+        }
+
+        let ideal_len = poly_len(&pts_raw);
+        let len_ratio = (user_len - ideal_len).abs() / user_len.max(ideal_len).max(unit);
+        if len_ratio > 0.65 {
+            return;
+        }
+
+        let ideal_pts = resample(&pts_raw, SAMPLES);
+        let ideal_dirs = tangents(&ideal_pts);
+
+        // 1. Windowed location error (allows natural finger acceleration/deceleration).
+        let mut loc_sum = 0.0f32;
+        for i in 0..SAMPLES {
+            let lo = i.saturating_sub(2);
+            let hi = (i + 2).min(SAMPLES - 1);
+            let mut m = f32::MAX;
+            for j in lo..=hi {
+                let d = dist(user_pts[i], ideal_pts[j]);
+                if d < m {
+                    m = d;
+                }
+            }
+            loc_sum += m;
+        }
+        let loc_err = (loc_sum / SAMPLES as f32) / unit;
+
+        // 2. Symmetric check: every key in the candidate word must actually be visited closely!
+        let mut key_miss = 0.0f32;
+        for &kp in &pts_raw {
+            let mut min_d = f32::MAX;
+            for &up in &user_pts {
+                let d = dist(kp, up);
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+            key_miss += min_d;
+        }
+        let key_err = (key_miss / pts_raw.len() as f32) / unit;
+
+        // 3. Shape / tangent direction error (0 = identical direction, 1 = orthogonal, 2 = opposite).
+        let mut dir_sum = 0.0f32;
+        for i in 0..user_dirs.len() {
+            let dot = (user_dirs[i].0 * ideal_dirs[i].0 + user_dirs[i].1 * ideal_dirs[i].1).clamp(-1.0, 1.0);
+            dir_sum += 1.0 - dot;
+        }
+        let dir_err = dir_sum / user_dirs.len().max(1) as f32;
+
+        let end_err = (d_start + d_end) / (2.0 * unit);
+        let score = loc_err * 0.45 + key_err * 0.35 + end_err * 0.55 + dir_err * 0.35 + len_ratio * 0.50 - freq_bonus;
+
+        if score < 1.45 {
             if let Some(existing) = best.iter_mut().find(|(w, _)| w == word) {
                 if score < existing.1 {
                     existing.1 = score;
@@ -117,11 +138,11 @@ pub fn decode(layout: &KeyLayout, path: &[(f32, f32)], dict: &LocalDict) -> Vec<
     };
 
     for (w, cnt) in dict.all_words() {
-        let bonus = ((cnt as f32).ln_1p() * 0.08).min(0.28);
+        let bonus = ((cnt as f32).ln_1p() * 0.07).min(0.22);
         score_word(w, bonus);
     }
     for (rank, &w) in COMMON_WORDS.iter().enumerate() {
-        let bonus = if rank < 120 { 0.10 } else if rank < 350 { 0.05 } else { 0.0 };
+        let bonus = if rank < 100 { 0.09 } else if rank < 350 { 0.04 } else { 0.0 };
         score_word(w, bonus);
     }
 
@@ -133,12 +154,24 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
+fn poly_len(pts: &[(f32, f32)]) -> f32 {
+    pts.windows(2).map(|w| dist(w[0], w[1])).sum()
+}
+
+fn tangents(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    pts.windows(2)
+        .map(|w| {
+            let dx = w[1].0 - w[0].0;
+            let dy = w[1].1 - w[0].1;
+            let len = dx.hypot(dy);
+            if len > 1e-4 { (dx / len, dy / len) } else { (0.0, 0.0) }
+        })
+        .collect()
+}
+
 fn resample(pts: &[(f32, f32)], target: usize) -> Vec<(f32, f32)> {
-    let mut total = 0.0f32;
-    for w in pts.windows(2) {
-        total += dist(w[0], w[1]);
-    }
-    if total < 1.0 {
+    let total = poly_len(pts);
+    if total < 1e-3 {
         return vec![pts[0]; target];
     }
     let step = total / (target - 1) as f32;
@@ -178,16 +211,18 @@ mod tests {
         (k.rect.0 + k.rect.2 * 0.5, k.rect.1 + k.rect.3 * 0.5)
     }
 
-    #[test]
-    fn decodes_swipe_for_hello_and_rust() {
-        let lay = KeyLayout::build(1080.0, 960.0, 3.0, 144.0, Settings::default(), Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
-        let dict = LocalDict::default();
-        let path_hello: Vec<(f32, f32)> = "helo".chars().map(|c| key_center(&lay, c)).collect();
-        let res = decode(&lay, &path_hello, &dict);
-        assert!(res.contains(&"hello".to_string()), "got {res:?}");
+    fn swipe_word(lay: &KeyLayout, word: &str, dict: &LocalDict) -> Vec<String> {
+        let pts: Vec<(f32, f32)> = word.chars().map(|c| key_center(lay, c)).collect();
+        decode(lay, &pts, dict)
+    }
 
-        let path_rust: Vec<(f32, f32)> = "rust".chars().map(|c| key_center(&lay, c)).collect();
-        let res2 = decode(&lay, &path_rust, &dict);
-        assert_eq!(res2.first().map(String::as_str), Some("rust"), "got {res2:?}");
+    #[test]
+    fn decodes_english_and_indonesian_swipes_accurately() {
+        let lay = KeyLayout::build(1080.0, 1020.0, 3.0, 144.0, Settings::default(), Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
+        let dict = LocalDict::default();
+        for w in ["hello", "world", "rust", "keyboard", "swipe", "thanks", "tidak", "bisa", "sudah", "anda"] {
+            let res = swipe_word(&lay, w, &dict);
+            assert_eq!(res.first().map(String::as_str), Some(w), "word={w} got={res:?}");
+        }
     }
 }

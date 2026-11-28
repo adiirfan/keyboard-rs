@@ -83,6 +83,7 @@ struct ActivePointer {
     last_x: f32,
     down_at: Instant,
     long_fired: bool,
+    moved_away: bool,
     last_repeat: Instant,
     cursor_scrubbed: bool,
     word_swiped: bool,
@@ -294,7 +295,12 @@ impl KeyboardState {
                         redraw = true;
                     }
                 }
-            } else if key.long_press.is_some() && !p.long_fired && now >= p.down_at + Duration::from_millis(LONG_PRESS_MS) {
+            } else if key.long_press.is_some()
+                && !p.long_fired
+                && !p.moved_away
+                && !self.gliding
+                && now >= p.down_at + Duration::from_millis(LONG_PRESS_MS)
+            {
                 p.long_fired = true;
                 if self.settings.haptics {
                     cmds.push(ImeCmd::Vibrate);
@@ -385,6 +391,7 @@ impl KeyboardState {
                     last_x: ev.x,
                     down_at: ev.t,
                     long_fired: false,
+                    moved_away: false,
                     last_repeat: ev.t,
                     cursor_scrubbed: false,
                     word_swiped: false,
@@ -457,16 +464,19 @@ impl KeyboardState {
                         }
                         // Swipe-to-type (glide typing) across alpha keys, or slide to neighbor key.
                         if !p.long_fired && matches!(key.action, KeyAction::Char(_)) {
+                            let moved_from_start = (ev.x - p.start_x).hypot(ev.y - p.start_y);
+                            if moved_from_start >= 12.0 * d {
+                                p.moved_away = true;
+                            }
                             if self.settings.glide_typing && self.page == Page::Alpha && !self.glide_path.is_empty() {
                                 let last = *self.glide_path.last().unwrap();
-                                if (ev.x - last.0).hypot(ev.y - last.1) >= 6.0 * d {
+                                if (ev.x - last.0).hypot(ev.y - last.1) >= 4.0 * d {
                                     self.glide_path.push((ev.x, ev.y));
-                                    if self.glide_path.len() > 120 {
+                                    if self.glide_path.len() > 200 {
                                         self.glide_path.remove(0);
                                     }
                                 }
-                                let moved_from_start = (ev.x - p.start_x).hypot(ev.y - p.start_y);
-                                if moved_from_start >= 32.0 * d {
+                                if moved_from_start >= 22.0 * d {
                                     self.gliding = true;
                                 }
                             } else if let Some(nk) = layout.hit_key(ev.x, ev.y)
@@ -508,7 +518,8 @@ impl KeyboardState {
                         return cmds;
                     }
                     if self.gliding {
-                        let path = std::mem::take(&mut self.glide_path);
+                        let mut path = std::mem::take(&mut self.glide_path);
+                        path.push((ev.x, ev.y));
                         self.gliding = false;
                         self.finish_glide(layout, &path, &mut cmds);
                         return cmds;
@@ -569,6 +580,7 @@ impl KeyboardState {
                 last_x: ev.x,
                 down_at: ev.t,
                 long_fired: false,
+                moved_away: false,
                 last_repeat: ev.t,
                 cursor_scrubbed: false,
                 word_swiped: false,

@@ -203,7 +203,7 @@ fn draw_keys_panel(
     quiet: Rgba,
 ) {
     let d = layout.d;
-    let pressed = state.pressed_keys();
+    let pressed = if state.glide_trail().is_empty() { state.pressed_keys() } else { Vec::new() };
 
     for (idx, k) in layout.keys.iter().enumerate() {
         let (kx, ky, kw, kh) = k.rect;
