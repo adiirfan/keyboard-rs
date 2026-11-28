@@ -38,6 +38,8 @@ public class HoloImeService extends InputMethodService {
     private final Handler main = new Handler(Looper.getMainLooper());
     private SurfaceView surfaceView;
     private ClipboardManager clipboard;
+    private Vibrator vibrator;
+    private AudioManager audioManager;
     private int bottomInsetPx = 0;
     private boolean initialized = false;
 
@@ -47,6 +49,8 @@ public class HoloImeService extends InputMethodService {
     public void onCreate() {
         super.onCreate();
         float density = getResources().getDisplayMetrics().density;
+        vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         nativeInit(this, getFilesDir().getAbsolutePath(), density);
         initialized = true;
 
@@ -313,7 +317,7 @@ public class HoloImeService extends InputMethodService {
 
     public void onVibrate() {
         try {
-            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            Vibrator v = vibrator;
             if (v != null && v.hasVibrator()) {
                 v.vibrate(VibrationEffect.createOneShot(14, 150));
             }
@@ -322,7 +326,7 @@ public class HoloImeService extends InputMethodService {
 
     public void onKeySound(int kind) {
         try {
-            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            AudioManager am = audioManager;
             if (am == null || am.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) return;
             int fx;
             switch (kind) {

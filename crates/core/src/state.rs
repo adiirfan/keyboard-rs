@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::clipboard::ClipboardStore;
 use crate::dict::LocalDict;
 use crate::emoji::{EmojiCategory, RecentEmoji};
-use crate::layout::{EnterKind, KeyAction, KeyLayout, Page, R4, ShiftMode, inside};
+use crate::layout::{EnterKind, KeyAction, KeyLayout, Page, R4, ShiftMode, inside, squared_dist_to_rect};
 use crate::settings::Settings;
 
 const LONG_PRESS_MS: u64 = 290;
@@ -77,6 +77,7 @@ pub struct KeyPopup {
 #[derive(Clone, Debug)]
 struct ActivePointer {
     id: i32,
+    start_key_idx: Option<usize>,
     key_idx: Option<usize>,
     start_x: f32,
     start_y: f32,
@@ -391,6 +392,7 @@ impl KeyboardState {
                 }
                 self.active.push(ActivePointer {
                     id: ev.id,
+                    start_key_idx: key_idx,
                     key_idx,
                     start_x: ev.x,
                     start_y: ev.y,
@@ -468,14 +470,16 @@ impl KeyboardState {
                             }
                             return cmds;
                         }
-                        // Swipe-to-type (glide typing) across alpha keys: only engage once finger
-                        // moves >= 38dp AND enters a different letter key (prevents accidental
-                        // glide triggers during normal fast thumb taps).
+                        // Live key tracking + swipe-to-type (glide typing):
+                        // Before glide engages (>= 38dp onto a different letter than start_key_idx),
+                        // always live-track the Char key under the thumb (just like Gboard/LatinIME),
+                        // so initial thumb-heel grazes on ACTION_DOWN settle cleanly onto the intended key!
                         if !p.long_fired && matches!(key.action, KeyAction::Char(_)) {
                             let moved_from_start = (ev.x - p.start_x).hypot(ev.y - p.start_y);
                             if moved_from_start >= 16.0 * d {
                                 p.moved_away = true;
                             }
+                            let hit_now = layout.hit_key(ev.x, ev.y);
                             if self.settings.glide_typing && self.page == Page::Alpha && !self.glide_path.is_empty() {
                                 let last = *self.glide_path.last().unwrap();
                                 if (ev.x - last.0).hypot(ev.y - last.1) >= 4.0 * d {
@@ -484,8 +488,8 @@ impl KeyboardState {
                                         self.glide_path.remove(0);
                                     }
                                 }
-                                let hit_other_letter = layout.hit_key(ev.x, ev.y).is_some_and(|nk| {
-                                    nk != kidx
+                                let hit_other_letter = hit_now.is_some_and(|nk| {
+                                    p.start_key_idx != Some(nk)
                                         && layout.keys.get(nk).is_some_and(|k| {
                                             matches!(&k.action, KeyAction::Char(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())
                                         })
@@ -493,12 +497,22 @@ impl KeyboardState {
                                 if moved_from_start >= 38.0 * d && hit_other_letter {
                                     self.gliding = true;
                                 }
-                            } else if let Some(nk) = layout.hit_key(ev.x, ev.y)
+                            }
+                            // AOSP LatinIME keyHysteresisDistance (8.0dp):
+                            // Only switch active key when finger moves >= 8dp past the current key's
+                            // visual edge — stops micro-jitter/roll on lift-off while still letting
+                            // intentional thumb adjustments slide cleanly onto the target key.
+                            let hyst2 = (8.0 * d) * (8.0 * d);
+                            if !self.gliding
+                                && let Some(nk) = hit_now
                                 && nk != kidx
+                                && squared_dist_to_rect(key.rect, ev.x, ev.y) >= hyst2
                                 && layout.keys.get(nk).is_some_and(|k| matches!(k.action, KeyAction::Char(_)))
                             {
                                 p.key_idx = Some(nk);
-                                p.down_at = ev.t;
+                                if !self.settings.glide_typing {
+                                    p.down_at = ev.t;
+                                }
                             }
                         }
                     }
@@ -543,6 +557,8 @@ impl KeyboardState {
                         return cmds;
                     }
                     self.glide_path.clear();
+                    // AOSP LatinIME `onUpEventInternal`: commit the hysteresis-stabilized `p.key_idx`
+                    // (never letting last-millisecond lift-off roll jump to a neighboring key!).
                     if let Some(kidx) = p.key_idx {
                         let is_bs = layout.keys.get(kidx).is_some_and(|k| k.action == KeyAction::Backspace);
                         if !(is_bs && p.long_fired) {
@@ -592,6 +608,7 @@ impl KeyboardState {
             let idx = (((ev.x - sx) / (sw / count as f32)) as usize).min(count - 1);
             self.active.push(ActivePointer {
                 id: ev.id,
+                start_key_idx: None,
                 key_idx: None,
                 start_x: ev.x,
                 start_y: ev.y,
