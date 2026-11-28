@@ -1,0 +1,381 @@
+package dev.keyboardrs.app;
+
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.inputmethodservice.InputMethodService;
+import android.media.AudioManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.widget.FrameLayout;
+
+import java.nio.ByteBuffer;
+import java.text.BreakIterator;
+
+/** Thin Android InputMethodService hosting a direct OpenGL ES 3.0 SurfaceView driven by Rust.
+ *  100% local-only — zero network permissions. */
+public class HoloImeService extends InputMethodService {
+    static { System.loadLibrary("keyboard"); }
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private SurfaceView surfaceView;
+    private ClipboardManager clipboard;
+    private int bottomInsetPx = 0;
+    private boolean initialized = false;
+
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = this::capturePrimaryClip;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        float density = getResources().getDisplayMetrics().density;
+        nativeInit(this, getFilesDir().getAbsolutePath(), density);
+        initialized = true;
+
+        clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard != null) {
+            try {
+                clipboard.addPrimaryClipChangedListener(clipListener);
+                capturePrimaryClip();
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        if (clipboard != null) {
+            try { clipboard.removePrimaryClipChangedListener(clipListener); } catch (RuntimeException ignored) {}
+        }
+        nativeSurfaceDestroyed();
+        super.onDestroy();
+    }
+
+    private int defaultNavBarPx() {
+        int resId = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+        int px = resId > 0 ? getResources().getDimensionPixelSize(resId) : 0;
+        int minPx = Math.round(48f * getResources().getDisplayMetrics().density);
+        return Math.max(px, minPx);
+    }
+
+    @Override
+    public View onCreateInputView() {
+        float density = getResources().getDisplayMetrics().density;
+        bottomInsetPx = Math.max(bottomInsetPx, defaultNavBarPx());
+        int heightPx = nativeComputeHeight(getFilesDir().getAbsolutePath(), density, bottomInsetPx);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                int nav = Math.max(
+                        insets.getInsets(WindowInsets.Type.navigationBars()).bottom,
+                        defaultNavBarPx()
+                );
+                if (nav != bottomInsetPx) {
+                    bottomInsetPx = nav;
+                    updateSurfaceHeight();
+                }
+            }
+            return v.onApplyWindowInsets(insets);
+        });
+
+        surfaceView = new SurfaceView(this) {
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                int action = ev.getActionMasked();
+                switch (action) {
+                    case MotionEvent.ACTION_DOWN:
+                    case MotionEvent.ACTION_POINTER_DOWN: {
+                        int idx = ev.getActionIndex();
+                        nativeTouch(ev.getPointerId(idx), 0, ev.getX(idx), ev.getY(idx));
+                        return true;
+                    }
+                    case MotionEvent.ACTION_MOVE: {
+                        int count = ev.getPointerCount();
+                        for (int i = 0; i < count; i++) {
+                            nativeTouch(ev.getPointerId(i), 1, ev.getX(i), ev.getY(i));
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_POINTER_UP: {
+                        int idx = ev.getActionIndex();
+                        nativeTouch(ev.getPointerId(idx), 2, ev.getX(idx), ev.getY(idx));
+                        return true;
+                    }
+                    case MotionEvent.ACTION_CANCEL: {
+                        int count = ev.getPointerCount();
+                        for (int i = 0; i < count; i++) {
+                            nativeTouch(ev.getPointerId(i), 3, ev.getX(i), ev.getY(i));
+                        }
+                        return true;
+                    }
+                }
+                return super.onTouchEvent(ev);
+            }
+        };
+        surfaceView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
+        surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                nativeSurfaceReady(holder.getSurface(), bottomInsetPx);
+            }
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                nativeSurfaceReady(holder.getSurface(), bottomInsetPx);
+            }
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                nativeSurfaceDestroyed();
+            }
+        });
+        root.addView(surfaceView);
+        return root;
+    }
+
+    private void updateSurfaceHeight() {
+        if (surfaceView == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        int heightPx = nativeComputeHeight(getFilesDir().getAbsolutePath(), density, bottomInsetPx);
+        ViewGroup.LayoutParams lp = surfaceView.getLayoutParams();
+        if (lp != null && lp.height != heightPx) {
+            lp.height = heightPx;
+            surfaceView.setLayoutParams(lp);
+        }
+    }
+
+    @Override
+    public void onStartInputView(EditorInfo info, boolean restarting) {
+        super.onStartInputView(info, restarting);
+        if (!initialized) {
+            float density = getResources().getDisplayMetrics().density;
+            nativeInit(this, getFilesDir().getAbsolutePath(), density);
+            initialized = true;
+        }
+        updateSurfaceHeight();
+        capturePrimaryClip();
+
+        int action = 0;
+        if (info != null) {
+            boolean noEnterAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+            boolean multiLine = (info.inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+            if (!noEnterAction && !multiLine) {
+                action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+            }
+        }
+        String before = "";
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) {
+            CharSequence cs = ic.getTextBeforeCursor(80, 0);
+            if (cs != null) before = cs.toString();
+        }
+        nativeStartInput(action, before);
+    }
+
+    @Override
+    public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
+                                  int candidatesStart, int candidatesEnd) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
+    }
+
+    private void capturePrimaryClip() {
+        if (clipboard == null) return;
+        try {
+            if (!clipboard.hasPrimaryClip()) return;
+            ClipData cd = clipboard.getPrimaryClip();
+            if (cd != null && cd.getItemCount() > 0) {
+                CharSequence txt = cd.getItemAt(0).coerceToText(this);
+                if (txt != null && txt.length() > 0) {
+                    nativeClipboardChanged(txt.toString());
+                }
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    // --- Callbacks invoked from Rust's ime-gl thread ---
+
+    public void onCommitText(String text) {
+        main.post(() -> {
+            InputConnection ic = getCurrentInputConnection();
+            if (ic != null) ic.commitText(text, 1);
+        });
+    }
+
+    public void onDeleteChars(int count) {
+        main.post(() -> {
+            InputConnection ic = getCurrentInputConnection();
+            if (ic == null) return;
+            CharSequence sel = ic.getSelectedText(0);
+            if (sel != null && sel.length() > 0) {
+                ic.commitText("", 1);
+                return;
+            }
+            CharSequence before = ic.getTextBeforeCursor(Math.max(16, count * 4), 0);
+            if (before == null || before.length() == 0) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                return;
+            }
+            String s = before.toString();
+            BreakIterator bi = BreakIterator.getCharacterInstance();
+            bi.setText(s);
+            int end = s.length();
+            int pos = end;
+            for (int i = 0; i < count && pos > 0; i++) {
+                int prev = bi.preceding(pos);
+                if (prev == BreakIterator.DONE) break;
+                pos = prev;
+            }
+            int del = end - pos;
+            if (del > 0) ic.deleteSurroundingText(del, 0);
+        });
+    }
+
+    public void onDeleteWord() {
+        main.post(() -> {
+            InputConnection ic = getCurrentInputConnection();
+            if (ic == null) return;
+            CharSequence sel = ic.getSelectedText(0);
+            if (sel != null && sel.length() > 0) {
+                ic.commitText("", 1);
+                return;
+            }
+            CharSequence before = ic.getTextBeforeCursor(64, 0);
+            if (before == null || before.length() == 0) return;
+            String s = before.toString();
+            int i = s.length();
+            while (i > 0 && Character.isWhitespace(s.charAt(i - 1))) i--;
+            while (i > 0 && !Character.isWhitespace(s.charAt(i - 1))) i--;
+            int del = s.length() - i;
+            if (del > 0) ic.deleteSurroundingText(del, 0);
+        });
+    }
+
+    public void onMoveCursor(int delta) {
+        main.post(() -> {
+            int key = delta < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+            int steps = Math.min(Math.abs(delta), 16);
+            for (int i = 0; i < steps; i++) {
+                sendDownUpKeyEvents(key);
+            }
+        });
+    }
+
+    public void onEnterAction() {
+        main.post(() -> {
+            InputConnection ic = getCurrentInputConnection();
+            EditorInfo info = getCurrentInputEditorInfo();
+            if (ic != null && info != null) {
+                int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                boolean noEnter = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+                boolean multi = (info.inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+                if (!noEnter && !multi && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                    if (ic.performEditorAction(action)) return;
+                }
+            }
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+        });
+    }
+
+    public void onContextAction(int kind) {
+        main.post(() -> {
+            InputConnection ic = getCurrentInputConnection();
+            if (ic == null) return;
+            if (kind == 0) {
+                ic.performContextMenuAction(android.R.id.copy);
+                main.postDelayed(this::capturePrimaryClip, 80);
+            } else if (kind == 1) {
+                ic.performContextMenuAction(android.R.id.cut);
+                main.postDelayed(this::capturePrimaryClip, 80);
+            } else if (kind == 2) {
+                ic.performContextMenuAction(android.R.id.paste);
+            }
+        });
+    }
+
+    public void onVibrate() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                v.vibrate(VibrationEffect.createOneShot(14, 150));
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    public void onKeySound(int kind) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null || am.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) return;
+            int fx;
+            switch (kind) {
+                case 1: fx = AudioManager.FX_KEYPRESS_SPACEBAR; break;
+                case 2: fx = AudioManager.FX_KEYPRESS_DELETE; break;
+                case 3: fx = AudioManager.FX_KEYPRESS_RETURN; break;
+                default: fx = AudioManager.FX_KEYPRESS_STANDARD; break;
+            }
+            am.playSoundEffect(fx, -1f);
+        } catch (RuntimeException ignored) {}
+    }
+
+    public void onOpenSettings() {
+        main.post(() -> {
+            try {
+                Intent i = new Intent(this, SettingsActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (RuntimeException ignored) {}
+        });
+    }
+
+    /** Rasterize any Unicode color emoji via Android's native NotoColorEmoji into premultiplied RGBA. */
+    public byte[] rasterizeEmoji(String emoji, int size) {
+        Bitmap b = null;
+        try {
+            b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(b);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setColor(Color.WHITE);
+            p.setTextSize(size * 0.76f);
+            Paint.FontMetrics fm = p.getFontMetrics();
+            float y = size * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+            c.drawText(emoji, size * 0.5f, y, p);
+            ByteBuffer buf = ByteBuffer.allocate(size * size * 4);
+            b.copyPixelsToBuffer(buf);
+            return buf.array();
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        } finally {
+            if (b != null) b.recycle();
+        }
+    }
+
+    public static native void nativeInit(HoloImeService service, String dataDir, float density);
+    public static native int nativeComputeHeight(String dataDir, float density, int bottomInset);
+    public static native void nativeSurfaceReady(Surface surface, int bottomInset);
+    public static native void nativeSurfaceDestroyed();
+    public static native void nativeStartInput(int imeAction, String beforeCursor);
+    public static native void nativeTouch(int pointerId, int kind, float x, float y);
+    public static native void nativeClipboardChanged(String text);
+    public static native void nativeReloadSettings();
+    public static native void nativeClearDict();
+    public static native void nativeClearClips();
+}

@@ -1,0 +1,390 @@
+//! Responsive Gboard-style Dark Holo keyboard geometry.
+//! Hides the separate number row on letters by default and puts subtle `1`–`0`
+//! long-press hints on the top QWERTY row (`q`..`p`).
+
+use crate::settings::Settings;
+
+pub type R4 = (f32, f32, f32, f32);
+
+pub fn inside(r: R4, x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShiftMode {
+    Lower,
+    Once,
+    CapsLock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Alpha,
+    Sym1,
+    Sym2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterKind {
+    Enter,
+    Done,
+    Go,
+    Search,
+    Send,
+    Next,
+}
+
+impl EnterKind {
+    pub fn from_ime_action(action: i32) -> EnterKind {
+        match action {
+            2 => EnterKind::Go,
+            3 => EnterKind::Search,
+            4 => EnterKind::Send,
+            5 => EnterKind::Next,
+            6 => EnterKind::Done,
+            _ => EnterKind::Enter,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EnterKind::Enter => "↵",
+            EnterKind::Done => "DONE",
+            EnterKind::Go => "GO",
+            EnterKind::Search => "SEARCH",
+            EnterKind::Send => "SEND",
+            EnterKind::Next => "NEXT",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Char(String),
+    Shift,
+    Backspace,
+    Space,
+    Enter,
+    SwitchPage(Page),
+    ToggleEmoji,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeySpec {
+    pub rect: R4,
+    pub label: String,
+    pub hint: Option<&'static str>,
+    pub long_press: Option<&'static str>,
+    pub action: KeyAction,
+    pub is_fn: bool,
+    pub is_accent: bool,
+}
+
+pub const TOP_BAR_DP: f32 = 42.0;
+pub const PAD_X_DP: f32 = 4.0;
+pub const PAD_Y_DP: f32 = 6.0;
+pub const GAP_X_DP: f32 = 4.0;
+pub const GAP_Y_DP: f32 = 7.0;
+pub const MIN_BOTTOM_DP: f32 = 48.0;
+
+/// Compute total keyboard surface height in physical pixels (including safe bottom clearance).
+pub fn total_height_px(d: f32, settings: Settings, bottom_inset_px: f32) -> i32 {
+    let row_h = settings.height.key_row_dp();
+    let num_h = if settings.number_row { 38.0 + GAP_Y_DP } else { 0.0 };
+    let body_dp = PAD_Y_DP * 2.0 + num_h + 4.0 * row_h + 3.0 * GAP_Y_DP;
+    let safe_bottom = bottom_inset_px.max(MIN_BOTTOM_DP * d);
+    ((TOP_BAR_DP + body_dp) * d + safe_bottom).round() as i32
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyLayout {
+    pub width: f32,
+    pub height: f32,
+    pub d: f32,
+    pub top_bar: R4,
+    pub body: R4,
+    pub keys: Vec<KeySpec>,
+}
+
+const ALPHA_R0: [(&str, &str); 10] = [
+    ("q", "1"), ("w", "2"), ("e", "3"), ("r", "4"), ("t", "5"),
+    ("y", "6"), ("u", "7"), ("i", "8"), ("o", "9"), ("p", "0"),
+];
+const ALPHA_R1: [(&str, &str); 9] = [
+    ("a", "@"), ("s", "#"), ("d", "$"), ("f", "_"), ("g", "&"),
+    ("h", "-"), ("j", "+"), ("k", "("), ("l", ")"),
+];
+const ALPHA_R2: [(&str, &str); 7] = [
+    ("z", "*"), ("x", "\""), ("c", "'"), ("v", ":"), ("b", ";"), ("n", "!"), ("m", "?"),
+];
+
+const SYM1_R0: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+const SYM1_R1: [&str; 10] = ["@", "#", "$", "_", "&", "-", "+", "(", ")", "/"];
+const SYM1_R2: [&str; 7] = ["*", "\"", "'", ":", ";", "!", "?"];
+
+const SYM2_R0: [&str; 10] = ["~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ"];
+const SYM2_R1: [&str; 10] = ["£", "€", "¥", "¢", "^", "°", "=", "{", "}", "\\"];
+const SYM2_R2: [&str; 7] = ["%", "©", "®", "™", "✓", "[", "]"];
+
+impl KeyLayout {
+    pub fn build(
+        width: f32,
+        height: f32,
+        d: f32,
+        bottom_inset: f32,
+        settings: Settings,
+        page: Page,
+        shift: ShiftMode,
+        enter: EnterKind,
+    ) -> KeyLayout {
+        let top_h = TOP_BAR_DP * d;
+        let top_bar = (0.0, 0.0, width, top_h);
+        let safe_bottom = bottom_inset.max(MIN_BOTTOM_DP * d);
+        let usable_h = (height - top_h - safe_bottom).max(120.0 * d);
+        let body = (0.0, top_h, width, usable_h);
+
+        let pad_x = PAD_X_DP * d;
+        let pad_y = PAD_Y_DP * d;
+        let gx = GAP_X_DP * d;
+        let gy = GAP_Y_DP * d;
+
+        // On very wide unfolded tablets/foldables, gently inset side margins for ergonomic thumb reach.
+        let side_margin = if width / d.max(0.5) > 760.0 {
+            ((width - 720.0 * d) * 0.5).max(pad_x)
+        } else {
+            pad_x
+        };
+        let row_x = side_margin;
+        let row_w = (width - 2.0 * side_margin).max(100.0);
+
+        let show_num = settings.number_row && page == Page::Alpha;
+        let num_h = if show_num { 36.0 * d } else { 0.0 };
+        let rows_area_h = usable_h - 2.0 * pad_y - if show_num { num_h + gy } else { 0.0 };
+        let row_h = ((rows_area_h - 3.0 * gy) / 4.0).max(32.0 * d);
+
+        let mut keys = Vec::with_capacity(48);
+        let mut cy = top_h + pad_y;
+
+        if show_num {
+            let kw = (row_w - 9.0 * gx) / 10.0;
+            for (i, &n) in SYM1_R0.iter().enumerate() {
+                keys.push(KeySpec {
+                    rect: (row_x + i as f32 * (kw + gx), cy, kw, num_h),
+                    label: n.to_string(),
+                    hint: None,
+                    long_press: None,
+                    action: KeyAction::Char(n.to_string()),
+                    is_fn: false,
+                    is_accent: false,
+                });
+            }
+            cy += num_h + gy;
+        }
+
+        let upper = shift != ShiftMode::Lower;
+        let fmt_alpha = |ch: &str| if upper { ch.to_ascii_uppercase() } else { ch.to_string() };
+
+        // Row 0
+        let kw10 = (row_w - 9.0 * gx) / 10.0;
+        match page {
+            Page::Alpha => {
+                for (i, &(ch, dig)) in ALPHA_R0.iter().enumerate() {
+                    let lbl = fmt_alpha(ch);
+                    keys.push(KeySpec {
+                        rect: (row_x + i as f32 * (kw10 + gx), cy, kw10, row_h),
+                        label: lbl.clone(),
+                        hint: if show_num { None } else { Some(dig) },
+                        long_press: Some(dig),
+                        action: KeyAction::Char(lbl),
+                        is_fn: false,
+                        is_accent: false,
+                    });
+                }
+            }
+            Page::Sym1 | Page::Sym2 => {
+                let src = if page == Page::Sym1 { &SYM1_R0 } else { &SYM2_R0 };
+                for (i, &ch) in src.iter().enumerate() {
+                    keys.push(KeySpec {
+                        rect: (row_x + i as f32 * (kw10 + gx), cy, kw10, row_h),
+                        label: ch.to_string(),
+                        hint: None,
+                        long_press: None,
+                        action: KeyAction::Char(ch.to_string()),
+                        is_fn: false,
+                        is_accent: false,
+                    });
+                }
+            }
+        }
+        cy += row_h + gy;
+
+        // Row 1
+        match page {
+            Page::Alpha => {
+                let inset = (kw10 + gx) * 0.5;
+                let w9 = row_w - 2.0 * inset;
+                let kw9 = (w9 - 8.0 * gx) / 9.0;
+                for (i, &(ch, alt)) in ALPHA_R1.iter().enumerate() {
+                    let lbl = fmt_alpha(ch);
+                    keys.push(KeySpec {
+                        rect: (row_x + inset + i as f32 * (kw9 + gx), cy, kw9, row_h),
+                        label: lbl.clone(),
+                        hint: None,
+                        long_press: Some(alt),
+                        action: KeyAction::Char(lbl),
+                        is_fn: false,
+                        is_accent: false,
+                    });
+                }
+            }
+            Page::Sym1 | Page::Sym2 => {
+                let src = if page == Page::Sym1 { &SYM1_R1 } else { &SYM2_R1 };
+                for (i, &ch) in src.iter().enumerate() {
+                    keys.push(KeySpec {
+                        rect: (row_x + i as f32 * (kw10 + gx), cy, kw10, row_h),
+                        label: ch.to_string(),
+                        hint: None,
+                        long_press: None,
+                        action: KeyAction::Char(ch.to_string()),
+                        is_fn: false,
+                        is_accent: false,
+                    });
+                }
+            }
+        }
+        cy += row_h + gy;
+
+        // Row 2: [Shift / Sym2] (1.45u) + 7 keys (1.0u each) + [Backspace] (1.45u)
+        let fn_w = (row_w - 8.0 * gx) * (1.45 / 9.9);
+        let mid_w = (row_w - 2.0 * fn_w - 8.0 * gx) / 7.0;
+        let (left_lbl, left_act) = match page {
+            Page::Alpha => (
+                match shift {
+                    ShiftMode::Lower => "⇧",
+                    ShiftMode::Once => "⇧",
+                    ShiftMode::CapsLock => "⇪",
+                },
+                KeyAction::Shift,
+            ),
+            Page::Sym1 => ("=\\<", KeyAction::SwitchPage(Page::Sym2)),
+            Page::Sym2 => ("?123", KeyAction::SwitchPage(Page::Sym1)),
+        };
+        keys.push(KeySpec {
+            rect: (row_x, cy, fn_w, row_h),
+            label: left_lbl.to_string(),
+            hint: None,
+            long_press: None,
+            action: left_act,
+            is_fn: true,
+            is_accent: page == Page::Alpha && shift != ShiftMode::Lower,
+        });
+        let mid_x = row_x + fn_w + gx;
+        for i in 0..7 {
+            let (lbl, lp) = match page {
+                Page::Alpha => (fmt_alpha(ALPHA_R2[i].0), Some(ALPHA_R2[i].1)),
+                Page::Sym1 => (SYM1_R2[i].to_string(), None),
+                Page::Sym2 => (SYM2_R2[i].to_string(), None),
+            };
+            keys.push(KeySpec {
+                rect: (mid_x + i as f32 * (mid_w + gx), cy, mid_w, row_h),
+                label: lbl.clone(),
+                hint: None,
+                long_press: lp,
+                action: KeyAction::Char(lbl),
+                is_fn: false,
+                is_accent: false,
+            });
+        }
+        keys.push(KeySpec {
+            rect: (row_x + row_w - fn_w, cy, fn_w, row_h),
+            label: "⌫".to_string(),
+            hint: None,
+            long_press: None,
+            action: KeyAction::Backspace,
+            is_fn: true,
+            is_accent: false,
+        });
+        cy += row_h + gy;
+
+        // Row 3: [?123/ABC] [,] [☺] [   Space   ] [.] [Enter]
+        let weights = [1.45f32, 0.95, 0.95, 4.15, 0.95, 1.55];
+        let sum: f32 = weights.iter().sum();
+        let avail = row_w - 5.0 * gx;
+        let mut bx = row_x;
+        let mut push_bottom = |w_idx: usize, label: &str, hint: Option<&'static str>, lp: Option<&'static str>, action: KeyAction, is_fn: bool, is_accent: bool| {
+            let w = avail * (weights[w_idx] / sum);
+            keys.push(KeySpec {
+                rect: (bx, cy, w, row_h),
+                label: label.to_string(),
+                hint,
+                long_press: lp,
+                action,
+                is_fn,
+                is_accent,
+            });
+            bx += w + gx;
+        };
+
+        let (sym_lbl, sym_target) = if page == Page::Alpha { ("?123", Page::Sym1) } else { ("ABC", Page::Alpha) };
+        push_bottom(0, sym_lbl, None, None, KeyAction::SwitchPage(sym_target), true, false);
+        let left_punct = if page == Page::Sym2 { "<" } else { "," };
+        push_bottom(1, left_punct, None, Some(";"), KeyAction::Char(left_punct.into()), true, false);
+        push_bottom(2, "☺", None, None, KeyAction::ToggleEmoji, true, false);
+        push_bottom(3, "", None, None, KeyAction::Space, false, false);
+        let right_punct = if page == Page::Sym2 { ">" } else { "." };
+        push_bottom(4, right_punct, Some("?"), Some("?"), KeyAction::Char(right_punct.into()), true, false);
+        push_bottom(5, enter.label(), None, None, KeyAction::Enter, true, true);
+
+        KeyLayout { width, height, d, top_bar, body, keys }
+    }
+
+    pub fn hit_key(&self, x: f32, y: f32) -> Option<usize> {
+        if !inside(self.body, x, y) {
+            return None;
+        }
+        if let Some(i) = self.keys.iter().position(|k| inside(k.rect, x, y)) {
+            return Some(i);
+        }
+        // Nearest key fallback for tiny taps in the 4dp gaps between keys (Gboard feel!).
+        let mut best: Option<(usize, f32)> = None;
+        for (i, k) in self.keys.iter().enumerate() {
+            let cx = (k.rect.0 + k.rect.2 * 0.5).clamp(k.rect.0, k.rect.0 + k.rect.2);
+            let cy = (k.rect.1 + k.rect.3 * 0.5).clamp(k.rect.1, k.rect.1 + k.rect.3);
+            let dx = (x - cx).abs().max(0.0) - k.rect.2 * 0.5;
+            let dy = (y - cy).abs().max(0.0) - k.rect.3 * 0.5;
+            let dist = dx.max(0.0).hypot(dy.max(0.0));
+            if dist <= 12.0 * self.d && best.is_none_or(|(_, bd)| dist < bd) {
+                best = Some((i, dist));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_layout_hides_number_row_by_default_and_has_digit_hints() {
+        let s = Settings::default();
+        let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Done);
+        // 10 + 9 + (1+7+1) + 6 = 34 keys (no separate 10-key number row)
+        assert_eq!(lay.keys.len(), 34);
+        assert_eq!(lay.keys[0].label, "q");
+        assert_eq!(lay.keys[0].hint, Some("1"));
+        assert_eq!(lay.keys[0].long_press, Some("1"));
+        assert_eq!(lay.keys[9].label, "p");
+        assert_eq!(lay.keys[9].long_press, Some("0"));
+    }
+
+    #[test]
+    fn optional_number_row_adds_10_keys() {
+        let s = Settings { number_row: true, ..Settings::default() };
+        let lay = KeyLayout::build(1080.0, 900.0, 3.0, 0.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
+        assert_eq!(lay.keys.len(), 44);
+        assert_eq!(lay.keys[0].label, "1");
+        assert_eq!(lay.keys[10].label, "q");
+        assert_eq!(lay.keys[10].hint, None);
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "kbd-ime"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "keyboard"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+kbd-core = { path = "../core" }
+kbd-draw = { path = "../draw" }
+kbd-platform = { path = "../platform" }
+ndk-sys = "0.6"
+glow = "0.18"
+jni = "0.22"
+log = "0.4"
+android_logger = "0.15"
