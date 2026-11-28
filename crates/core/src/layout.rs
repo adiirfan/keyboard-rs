@@ -80,11 +80,11 @@ pub struct KeySpec {
     pub is_accent: bool,
 }
 
-pub const TOP_BAR_DP: f32 = 42.0;
+pub const TOP_BAR_DP: f32 = 40.0;
 pub const PAD_X_DP: f32 = 3.5;
-pub const PAD_Y_DP: f32 = 8.0;
+pub const PAD_Y_DP: f32 = 6.0;
 pub const GAP_X_DP: f32 = 4.8;
-pub const GAP_Y_DP: f32 = 9.0;
+pub const GAP_Y_DP: f32 = 8.0;
 pub const MIN_BOTTOM_DP: f32 = 48.0;
 
 /// Compute total keyboard surface height in physical pixels (including safe bottom clearance).
@@ -341,49 +341,56 @@ impl KeyLayout {
         KeyLayout { width, height, d, top_bar, body, keys }
     }
 
-    /// Seamless row-first hit-testing: zero dead zones in gaps and edge keys
-    /// extend all the way to the left/right edges of the screen.
+    /// Pure geometric hit-testing with capacitive thumb-parallax compensation:
+    /// 1. Thumb pads naturally contact ~5dp lower than the visual key center on letter
+    ///    rows, so letter-row hits are shifted gently upward (never stealing taps from
+    ///    the Spacebar / bottom row).
+    /// 2. Signed-distance hit-testing eliminates dead zones in gaps and extends edge
+    ///    keys cleanly to the left/right edges of the screen.
     pub fn hit_key(&self, x: f32, y: f32) -> Option<usize> {
         if !inside(self.body, x, y) || self.keys.is_empty() {
             return None;
         }
-        // 1. Find the closest row vertically (by distance to each key's vertical span).
-        let mut best_y_dist = f32::MAX;
-        for k in &self.keys {
-            let dy = if y < k.rect.1 {
-                k.rect.1 - y
-            } else if y > k.rect.1 + k.rect.3 {
-                y - (k.rect.1 + k.rect.3)
-            } else {
-                0.0
-            };
-            if dy < best_y_dist {
-                best_y_dist = dy;
-            }
-        }
-        // 2. Among keys on that closest row, pick the one closest horizontally.
-        let tol = 2.0 * self.d;
+        let bottom_row_top = self
+            .keys
+            .iter()
+            .map(|k| k.rect.1)
+            .fold(0.0f32, f32::max);
+        let in_bottom_band = y >= bottom_row_top - 3.0 * self.d;
+        let y_eff = if in_bottom_band {
+            y
+        } else {
+            (y - 5.0 * self.d).max(self.body.1)
+        };
+
         let mut best: Option<(usize, f32)> = None;
         for (i, k) in self.keys.iter().enumerate() {
-            let dy = if y < k.rect.1 {
-                k.rect.1 - y
-            } else if y > k.rect.1 + k.rect.3 {
-                y - (k.rect.1 + k.rect.3)
+            let (rx, ry, rw, rh) = k.rect;
+            let dx_out = if x < rx {
+                rx - x
+            } else if x > rx + rw {
+                x - (rx + rw)
             } else {
                 0.0
             };
-            if dy > best_y_dist + tol {
-                continue;
-            }
-            let dx = if x < k.rect.0 {
-                k.rect.0 - x
-            } else if x > k.rect.0 + k.rect.2 {
-                x - (k.rect.0 + k.rect.2)
+            let dy_out = if y_eff < ry {
+                ry - y_eff
+            } else if y_eff > ry + rh {
+                y_eff - (ry + rh)
             } else {
                 0.0
             };
-            if best.is_none_or(|(_, bd)| dx < bd) {
-                best = Some((i, dx));
+            let sdf = if dx_out == 0.0 && dy_out == 0.0 {
+                let d_edge = (x - rx)
+                    .min(rx + rw - x)
+                    .min(y_eff - ry)
+                    .min(ry + rh - y_eff);
+                -d_edge
+            } else {
+                dx_out.hypot(dy_out)
+            };
+            if best.is_none_or(|(_, bs)| sdf < bs) {
+                best = Some((i, sdf));
             }
         }
         best.map(|(i, _)| i)
@@ -397,7 +404,7 @@ mod tests {
     #[test]
     fn alpha_layout_hides_number_row_by_default_and_has_digit_hints() {
         let s = Settings::default();
-        let lay = KeyLayout::build(1080.0, 960.0, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Done);
+        let lay = KeyLayout::build(1080.0, 924.0, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Done);
         // 10 + 9 + (1+7+1) + 5 = 33 keys (no separate 10-key number row)
         assert_eq!(lay.keys.len(), 33);
         assert_eq!(lay.keys[0].label, "q");
@@ -408,9 +415,37 @@ mod tests {
     }
 
     #[test]
+    fn thumb_parallax_rescues_slightly_low_row0_taps_without_stealing_spacebar() {
+        let s = Settings::default();
+        let h = total_height_px(3.0, s, 144.0) as f32;
+        let lay = KeyLayout::build(1080.0, h, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
+        let key_i = lay.keys.iter().find(|k| k.label == "i").unwrap();
+        let key_k = lay.keys.iter().find(|k| k.label == "k").unwrap();
+        let key_space = lay.keys.iter().find(|k| k.action == KeyAction::Space).unwrap();
+
+        // Tap just below 'i' (in the gap above 'k'): upward thumb parallax keeps it on 'i'
+        let x = key_i.rect.0 + key_i.rect.2 * 0.5;
+        let y_low = key_i.rect.1 + key_i.rect.3 + 4.5 * lay.d;
+        let hit = lay.hit_key(x, y_low).unwrap();
+        assert_eq!(lay.keys[hit].label, "i");
+
+        // Solid center tap on 'k' always hits 'k'
+        let kx = key_k.rect.0 + key_k.rect.2 * 0.5;
+        let ky = key_k.rect.1 + key_k.rect.3 * 0.5;
+        let khit = lay.hit_key(kx, ky).unwrap();
+        assert_eq!(lay.keys[khit].label, "k");
+
+        // Top edge of Spacebar stays Spacebar (never jumps up to v/b/n)
+        let sx = key_space.rect.0 + key_space.rect.2 * 0.5;
+        let sy = key_space.rect.1 + 1.0;
+        let shit = lay.hit_key(sx, sy).unwrap();
+        assert_eq!(lay.keys[shit].action, KeyAction::Space);
+    }
+
+    #[test]
     fn optional_number_row_adds_10_keys() {
         let s = Settings { number_row: true, ..Settings::default() };
-        let lay = KeyLayout::build(1080.0, 1080.0, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
+        let lay = KeyLayout::build(1080.0, 1060.0, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
         assert_eq!(lay.keys.len(), 43);
         assert_eq!(lay.keys[0].label, "1");
         assert_eq!(lay.keys[10].label, "q");
