@@ -127,6 +127,7 @@ public class SettingsActivity extends Activity {
             saveAndRebuild();
         });
         addToggleRow("Dedicated number row", "Show 1–0 row above letters (off by default, Gboard-style)", "number_row", false, accent);
+        addToggleRow("Split on wide screens", "Ergonomic split thumb keyboard when unfolded or on tablets", "split_wide", true, accent);
         addToggleRow("Swipe to type", "Glide across letters to type words (100% offline)", "glide_typing", true, accent);
         addToggleRow("Vibration on keypress", "Tactile haptic feedback when typing", "haptics", true, accent);
         addToggleRow("Sound on keypress", "System keypress audio (respects silent mode)", "sound", true, accent);
@@ -255,6 +256,7 @@ public class SettingsActivity extends Activity {
         prefs.put("accent", "blue");
         prefs.put("height", "normal");
         prefs.put("number_row", "off");
+        prefs.put("split_wide", "on");
         prefs.put("glide_typing", "on");
         prefs.put("haptics", "on");
         prefs.put("sound", "on");

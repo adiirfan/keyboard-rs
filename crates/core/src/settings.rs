@@ -74,6 +74,8 @@ pub struct Settings {
     pub height: HeightPreset,
     /// Dedicated number row above letters (OFF by default, Gboard-style).
     pub number_row: bool,
+    /// Split thumb layout on wide / unfolded screens (>= 600dp wide).
+    pub split_wide: bool,
     pub haptics: bool,
     pub sound: bool,
     pub glide_typing: bool,
@@ -89,6 +91,7 @@ impl Default for Settings {
             accent: Accent::Blue,
             height: HeightPreset::Normal,
             number_row: false,
+            split_wide: true,
             haptics: true,
             sound: true,
             glide_typing: true,
@@ -115,10 +118,11 @@ fn parse_bool(s: &str) -> Option<bool> {
 impl Settings {
     pub fn to_text(&self) -> String {
         format!(
-            "set accent {}\nset height {}\nset number_row {}\nset haptics {}\nset sound {}\nset glide_typing {}\nset auto_cap {}\nset double_space_period {}\nset key_popups {}\nset cursor_swipe {}\n",
+            "set accent {}\nset height {}\nset number_row {}\nset split_wide {}\nset haptics {}\nset sound {}\nset glide_typing {}\nset auto_cap {}\nset double_space_period {}\nset key_popups {}\nset cursor_swipe {}\n",
             self.accent.word(),
             self.height.word(),
             on_off(self.number_row),
+            on_off(self.split_wide),
             on_off(self.haptics),
             on_off(self.sound),
             on_off(self.glide_typing),
@@ -138,6 +142,7 @@ impl Settings {
                 "accent" => if let Some(a) = Accent::from_word(v) { s.accent = a; },
                 "height" => if let Some(h) = HeightPreset::from_word(v) { s.height = h; },
                 "number_row" => if let Some(b) = parse_bool(v) { s.number_row = b; },
+                "split_wide" => if let Some(b) = parse_bool(v) { s.split_wide = b; },
                 "haptics" => if let Some(b) = parse_bool(v) { s.haptics = b; },
                 "sound" => if let Some(b) = parse_bool(v) { s.sound = b; },
                 "glide_typing" => if let Some(b) = parse_bool(v) { s.glide_typing = b; },
@@ -162,6 +167,7 @@ mod tests {
             accent: Accent::Orange,
             height: HeightPreset::Tall,
             number_row: true,
+            split_wide: false,
             haptics: false,
             sound: false,
             glide_typing: false,

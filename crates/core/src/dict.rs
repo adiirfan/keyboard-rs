@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use crate::common_words::COMMON_WORDS;
+
 const MAX_WORDS: usize = 4000;
 const MAX_BIGRAMS: usize = 4000;
 
@@ -97,6 +99,56 @@ impl LocalDict {
         self.words.clear();
         self.bigrams.clear();
         self.seq = 0;
+    }
+
+    /// Per-letter spatial target boost `[0.0 ..= 1.0]` for `a..z` given the current
+    /// word prefix — used strictly for invisible border-seam hitbox expansion (NOT autocorrect!).
+    /// Uses clean offline English+Indonesian vocabulary + a dictionary-free character-bigram
+    /// fallback so accidental repeated typos in `words.txt` can never poison key hitboxes.
+    pub fn next_char_weights(&self, prefix: &str) -> [f32; 26] {
+        let mut w = [0.0f32; 26];
+        let low = sanitize(prefix);
+        if low.is_empty() || !low.is_ascii() {
+            return w;
+        }
+        let n = low.len();
+        let mut any_prefix_match = false;
+        // 1. Built-in offline English & Indonesian common words (frequency + short-word ranked!)
+        for (rank, &word) in COMMON_WORDS.iter().enumerate() {
+            if word.len() > n && word.starts_with(&low) {
+                let b = word.as_bytes()[n];
+                if b.is_ascii_lowercase() {
+                    let rank_w: f32 = if rank < 100 {
+                        1.0
+                    } else if rank < 250 {
+                        0.88
+                    } else if rank < 500 {
+                        0.76
+                    } else {
+                        0.64
+                    };
+                    // Slightly favor shorter/completing words (e.g. "bad"/"over" over "basically"/"october")
+                    let len_bonus: f32 = if word.len() == n + 1 { 0.10 } else { 0.0 };
+                    let boost = (rank_w + len_bonus).min(1.0);
+                    let slot = &mut w[(b - b'a') as usize];
+                    *slot = slot.max(boost);
+                    any_prefix_match = true;
+                }
+            }
+        }
+        // 2. Dictionary-free character-bigram fallback (for words not in COMMON_WORDS!)
+        if !any_prefix_match
+            && let Some(&last) = low.as_bytes().last()
+            && last.is_ascii_lowercase()
+        {
+            for &ch in common_followers(last).as_bytes() {
+                if ch.is_ascii_lowercase() {
+                    let slot = &mut w[(ch - b'a') as usize];
+                    *slot = slot.max(0.65);
+                }
+            }
+        }
+        w
     }
 
     /// Return up to 3 suggestions for the current `prefix` and `prev_word`
@@ -196,6 +248,39 @@ fn sanitize(s: &str) -> String {
         .filter(|c| c.is_alphabetic() || *c == '\'' || *c == '-')
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// Compact dictionary-free English + Indonesian common next-letter table for unseen words.
+fn common_followers(prev: u8) -> &'static str {
+    match prev {
+        b'a' => "nrstldkimpbgcuy",
+        b'b' => "aeuiorly",
+        b'c' => "aeohikrutl",
+        b'd' => "aeiouryn",
+        b'e' => "rnstldamcpkvg",
+        b'f' => "aeiouorlft",
+        b'g' => "aeuiorhgn",
+        b'h' => "aeiouyrt",
+        b'i' => "nstlrcmdkagp",
+        b'j' => "auoei",
+        b'k' => "aeiunorlsk",
+        b'l' => "aeioultyd",
+        b'm' => "aeiuobp",
+        b'n' => "gtdesaikoyc",
+        b'o' => "nrutmlwspvdkx",
+        b'p' => "aeiourlpt",
+        b'q' => "u",
+        b'r' => "aeioustydkmn",
+        b's' => "aeiutphckmol",
+        b't' => "heaioruysw",
+        b'u' => "nrstldmkpgc",
+        b'v' => "eiaou",
+        b'w' => "haeiolr",
+        b'x' => "tpceai",
+        b'y' => "aoeius",
+        b'z' => "aeiouy",
+        _ => "",
+    }
 }
 
 #[cfg(test)]

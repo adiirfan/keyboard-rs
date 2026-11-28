@@ -365,7 +365,12 @@ impl KeyboardState {
                     self.fire_key(layout, ki, lp, ev.t, &mut cmds);
                 }
 
-                let key_idx = layout.hit_key(ev.x, ev.y);
+                let weights = if self.page == Page::Alpha && !self.current_word.is_empty() {
+                    self.dict.next_char_weights(&self.current_word)
+                } else {
+                    [0.0; 26]
+                };
+                let key_idx = layout.hit_key_weighted(ev.x, ev.y, &weights);
                 if let Some(ki) = key_idx {
                     if self.settings.haptics {
                         cmds.push(ImeCmd::Vibrate);
@@ -498,15 +503,14 @@ impl KeyboardState {
                                     self.gliding = true;
                                 }
                             }
-                            // AOSP LatinIME keyHysteresisDistance (8.0dp):
-                            // Only switch active key when finger moves >= 8dp past the current key's
-                            // visual edge — stops micro-jitter/roll on lift-off while still letting
-                            // intentional thumb adjustments slide cleanly onto the target key.
-                            let hyst2 = (8.0 * d) * (8.0 * d);
+                            // Simple Keyboard / AOSP keyHysteresisDistance (5.0dp from hitbox edge):
+                            // Prevents micro-jitter on lift-off while letting intentional thumb
+                            // adjustments slide cleanly onto the target key.
+                            let hyst2 = (5.0 * d) * (5.0 * d);
                             if !self.gliding
                                 && let Some(nk) = hit_now
                                 && nk != kidx
-                                && squared_dist_to_rect(key.rect, ev.x, ev.y) >= hyst2
+                                && squared_dist_to_rect(key.hitbox, ev.x, ev.y) >= hyst2
                                 && layout.keys.get(nk).is_some_and(|k| matches!(k.action, KeyAction::Char(_)))
                             {
                                 p.key_idx = Some(nk);

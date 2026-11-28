@@ -3,6 +3,7 @@ package dev.keyboardrs.app;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -165,6 +166,19 @@ public class HoloImeService extends InputMethodService {
             lp.height = heightPx;
             surfaceView.setLayoutParams(lp);
         }
+    }
+
+    @Override
+    public boolean onEvaluateFullscreenMode() {
+        // Never cover the app with Android's white fullscreen extract box on unfolded / landscape screens.
+        return false;
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        bottomInsetPx = defaultNavBarPx();
+        updateSurfaceHeight();
     }
 
     @Override
