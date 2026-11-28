@@ -208,7 +208,7 @@ fn draw_keys_panel(
     for (idx, k) in layout.keys.iter().enumerate() {
         let (kx, ky, kw, kh) = k.rect;
         let is_pressed = pressed.contains(&idx);
-        let rad = 3.0 * d;
+        let rad = 4.5 * d;
 
         if k.is_accent && k.action == KeyAction::Enter {
             let bg = if is_pressed { accent.with_alpha(0.75) } else { accent };

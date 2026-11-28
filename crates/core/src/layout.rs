@@ -81,10 +81,10 @@ pub struct KeySpec {
 }
 
 pub const TOP_BAR_DP: f32 = 42.0;
-pub const PAD_X_DP: f32 = 4.0;
-pub const PAD_Y_DP: f32 = 6.0;
-pub const GAP_X_DP: f32 = 4.0;
-pub const GAP_Y_DP: f32 = 7.0;
+pub const PAD_X_DP: f32 = 5.5;
+pub const PAD_Y_DP: f32 = 9.0;
+pub const GAP_X_DP: f32 = 6.0;
+pub const GAP_Y_DP: f32 = 11.0;
 pub const MIN_BOTTOM_DP: f32 = 48.0;
 
 /// Compute total keyboard surface height in physical pixels (including safe bottom clearance).
@@ -254,9 +254,13 @@ impl KeyLayout {
         }
         cy += row_h + gy;
 
-        // Row 2: [Shift / Sym2] (1.45u) + 7 keys (1.0u each) + [Backspace] (1.45u)
-        let fn_w = (row_w - 8.0 * gx) * (1.45 / 9.9);
-        let mid_w = (row_w - 2.0 * fn_w - 8.0 * gx) / 7.0;
+        // Row 2: Gboard-style — letters keep the exact same width as q..p and a..l,
+        // with extra visual breathing room separating Shift/Backspace from z and m.
+        let fn_gap = gx * 1.85;
+        let mid_w = kw10;
+        let letters_span = 7.0 * mid_w + 6.0 * gx;
+        let fn_w = ((row_w - letters_span - 2.0 * fn_gap) * 0.5).max(mid_w * 1.15);
+        let mid_x = row_x + fn_w + fn_gap;
         let (left_lbl, left_act) = match page {
             Page::Alpha => (
                 match shift {
@@ -278,7 +282,6 @@ impl KeyLayout {
             is_fn: true,
             is_accent: page == Page::Alpha && shift != ShiftMode::Lower,
         });
-        let mid_x = row_x + fn_w + gx;
         for i in 0..7 {
             let (lbl, lp) = match page {
                 Page::Alpha => (fmt_alpha(ALPHA_R2[i].0), Some(ALPHA_R2[i].1)),
