@@ -99,49 +99,30 @@ impl LocalDict {
         self.seq = 0;
     }
 
-    /// Return up to 3 suggestions for the current `prefix` and `prev_word`.
+    /// Return up to 3 suggestions for the current `prefix` and `prev_word`
+    /// strictly from the user's locally learned previously-used words.
     pub fn suggest(&self, prefix: &str, prev_word: Option<&str>) -> Vec<String> {
         let low = sanitize(prefix);
-        let cap_first = prefix.chars().next().is_some_and(char::is_uppercase);
-        let all_caps = prefix.chars().count() >= 2 && prefix.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-
-        let fmt = |w: &str| -> String {
-            if all_caps {
-                w.to_uppercase()
-            } else if cap_first {
-                let mut ch = w.chars();
-                match ch.next() {
-                    Some(c) => c.to_uppercase().to_string() + ch.as_str(),
-                    None => String::new(),
-                }
-            } else {
-                w.to_string()
-            }
-        };
-
         let mut out: Vec<String> = Vec::with_capacity(3);
+
         if !low.is_empty() {
-            // Boost words that also match the previous word's bigram.
             let prev = prev_word.map(sanitize).filter(|p| !p.is_empty());
-            let mut scored: Vec<(&str, u64, u64)> = self
-                .words
-                .iter()
-                .filter(|(w, _)| w.starts_with(&low))
-                .map(|(w, &(cnt, seq))| {
+            let mut scored: Vec<(&str, i64, u64)> = Vec::new();
+            for (w, &(cnt, seq)) in &self.words {
+                if w.starts_with(&low) {
                     let bigram_boost = prev
                         .as_ref()
                         .and_then(|p| self.bigrams.get(&(p.clone(), w.clone())))
-                        .map_or(0u64, |(bc, _)| (*bc as u64) * 5);
-                    let exact_boost = if w == &low { 2 } else { 0 };
-                    (w.as_str(), cnt as u64 + bigram_boost + exact_boost, seq)
-                })
-                .collect();
+                        .map_or(0i64, |(bc, _)| (*bc as i64) * 20);
+                    let exact = if w == &low { 30 } else { 0 };
+                    scored.push((w.as_str(), cnt as i64 * 4 + bigram_boost + exact, seq));
+                }
+            }
             scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
             for (w, _, _) in scored.into_iter().take(3) {
-                out.push(fmt(w));
+                out.push(match_case(prefix, w));
             }
-            // Keep the user's exact typed text selectable if not already present.
-            if out.is_empty() && prefix.chars().count() >= 1 {
+            if out.is_empty() {
                 out.push(prefix.to_string());
             }
             return out;
@@ -157,7 +138,7 @@ impl LocalDict {
                 .collect();
             nexts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
             for (w, _, _) in nexts.into_iter().take(3) {
-                out.push(fmt(w));
+                out.push(w.to_string());
             }
         }
         if out.len() < 3 {
@@ -168,7 +149,7 @@ impl LocalDict {
                 .collect();
             top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
             for (w, _, _) in top {
-                let s = fmt(w);
+                let s = w.to_string();
                 if !out.contains(&s) {
                     out.push(s);
                     if out.len() == 3 {
@@ -190,6 +171,22 @@ impl LocalDict {
         bigs.sort_by(|a, b| b.1.cmp(&a.1));
         bigs.truncate(MAX_BIGRAMS);
         self.bigrams = bigs.into_iter().collect();
+    }
+}
+
+fn match_case(sample: &str, word: &str) -> String {
+    let cap_first = sample.chars().next().is_some_and(char::is_uppercase);
+    let all_caps = sample.chars().count() >= 2 && sample.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+    if all_caps {
+        word.to_uppercase()
+    } else if cap_first {
+        let mut ch = word.chars();
+        match ch.next() {
+            Some(c) => c.to_uppercase().to_string() + ch.as_str(),
+            None => String::new(),
+        }
+    } else {
+        word.to_string()
     }
 }
 

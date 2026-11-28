@@ -695,9 +695,6 @@ impl KeyboardState {
                 } else {
                     self.commit_boundary_word(cmds);
                     self.last_committed_alnum = s.chars().all(char::is_alphanumeric);
-                    if self.settings.auto_cap && matches!(s.as_str(), "." | "!" | "?") && self.shift != ShiftMode::CapsLock {
-                        // Auto-cap triggers after the following space.
-                    }
                 }
                 cmds.push(ImeCmd::Commit(s.clone()));
                 if self.page == Page::Alpha && self.shift == ShiftMode::Once && is_word_ch {
