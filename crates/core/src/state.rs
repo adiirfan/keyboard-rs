@@ -342,18 +342,24 @@ impl KeyboardState {
                     return cmds;
                 }
 
-                // Multi-touch fast typing rollover: commit any earlier character key already down.
+                // Multi-touch fast typing rollover: commit any earlier Char or Space key already down
+                // (so fast two-thumb typing never scrambles "the quick" into "theq uick").
                 let mut to_commit = Vec::new();
                 self.active.retain(|p| {
                     if let Some(ki) = p.key_idx
+                        && !p.cursor_scrubbed
                         && let Some(k) = layout.keys.get(ki)
-                        && matches!(k.action, KeyAction::Char(_))
+                        && matches!(k.action, KeyAction::Char(_) | KeyAction::Space)
                     {
                         to_commit.push((ki, p.long_fired));
                         return false;
                     }
                     true
                 });
+                if !to_commit.is_empty() {
+                    self.glide_path.clear();
+                    self.gliding = false;
+                }
                 for (ki, lp) in to_commit {
                     self.fire_key(layout, ki, lp, ev.t, &mut cmds);
                 }
@@ -462,10 +468,12 @@ impl KeyboardState {
                             }
                             return cmds;
                         }
-                        // Swipe-to-type (glide typing) across alpha keys, or slide to neighbor key.
+                        // Swipe-to-type (glide typing) across alpha keys: only engage once finger
+                        // moves >= 38dp AND enters a different letter key (prevents accidental
+                        // glide triggers during normal fast thumb taps).
                         if !p.long_fired && matches!(key.action, KeyAction::Char(_)) {
                             let moved_from_start = (ev.x - p.start_x).hypot(ev.y - p.start_y);
-                            if moved_from_start >= 12.0 * d {
+                            if moved_from_start >= 16.0 * d {
                                 p.moved_away = true;
                             }
                             if self.settings.glide_typing && self.page == Page::Alpha && !self.glide_path.is_empty() {
@@ -476,7 +484,13 @@ impl KeyboardState {
                                         self.glide_path.remove(0);
                                     }
                                 }
-                                if moved_from_start >= 22.0 * d {
+                                let hit_other_letter = layout.hit_key(ev.x, ev.y).is_some_and(|nk| {
+                                    nk != kidx
+                                        && layout.keys.get(nk).is_some_and(|k| {
+                                            matches!(&k.action, KeyAction::Char(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())
+                                        })
+                                });
+                                if moved_from_start >= 38.0 * d && hit_other_letter {
                                     self.gliding = true;
                                 }
                             } else if let Some(nk) = layout.hit_key(ev.x, ev.y)
@@ -521,7 +535,11 @@ impl KeyboardState {
                         let mut path = std::mem::take(&mut self.glide_path);
                         path.push((ev.x, ev.y));
                         self.gliding = false;
-                        self.finish_glide(layout, &path, &mut cmds);
+                        if !self.finish_glide(layout, &path, &mut cmds)
+                            && let Some(kidx) = p.key_idx
+                        {
+                            self.fire_key(layout, kidx, false, ev.t, &mut cmds);
+                        }
                         return cmds;
                     }
                     self.glide_path.clear();
@@ -589,9 +607,9 @@ impl KeyboardState {
         }
     }
 
-    fn finish_glide(&mut self, layout: &KeyLayout, path: &[(f32, f32)], cmds: &mut Vec<ImeCmd>) {
+    fn finish_glide(&mut self, layout: &KeyLayout, path: &[(f32, f32)], cmds: &mut Vec<ImeCmd>) -> bool {
         let candidates = crate::glide::decode(layout, path, &self.dict);
-        let Some(top_raw) = candidates.first() else { return };
+        let Some(top_raw) = candidates.first() else { return false };
         let shift = self.shift;
         let fmt = |w: &str| match shift {
             ShiftMode::CapsLock => w.to_uppercase(),
@@ -624,6 +642,7 @@ impl KeyboardState {
             self.shift = ShiftMode::Lower;
         }
         self.suggestions = candidates.iter().map(|w| fmt(w)).collect();
+        true
     }
 
     fn apply_suggestion(&mut self, idx: usize, cmds: &mut Vec<ImeCmd>) {

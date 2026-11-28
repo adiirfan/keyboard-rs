@@ -44,9 +44,9 @@ pub enum HeightPreset {
 impl HeightPreset {
     pub fn key_row_dp(self) -> f32 {
         match self {
-            HeightPreset::Compact => 43.0,
-            HeightPreset::Normal => 48.0,
-            HeightPreset::Tall => 54.0,
+            HeightPreset::Compact => 46.0,
+            HeightPreset::Normal => 51.0,
+            HeightPreset::Tall => 57.0,
         }
     }
 

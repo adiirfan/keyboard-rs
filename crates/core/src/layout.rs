@@ -81,10 +81,10 @@ pub struct KeySpec {
 }
 
 pub const TOP_BAR_DP: f32 = 42.0;
-pub const PAD_X_DP: f32 = 5.5;
-pub const PAD_Y_DP: f32 = 9.0;
-pub const GAP_X_DP: f32 = 6.0;
-pub const GAP_Y_DP: f32 = 11.0;
+pub const PAD_X_DP: f32 = 3.5;
+pub const PAD_Y_DP: f32 = 8.0;
+pub const GAP_X_DP: f32 = 4.8;
+pub const GAP_Y_DP: f32 = 9.0;
 pub const MIN_BOTTOM_DP: f32 = 48.0;
 
 /// Compute total keyboard surface height in physical pixels (including safe bottom clearance).
@@ -309,10 +309,11 @@ impl KeyLayout {
         });
         cy += row_h + gy;
 
-        // Row 3: [?123/ABC] [,] [☺] [   Space   ] [.] [Enter]
-        let weights = [1.45f32, 0.95, 0.95, 4.15, 0.95, 1.55];
+        // Row 3: Clean 5-key bottom row [?123/ABC] [,] [   Wide Space   ] [.] [Enter]
+        // (Emoji is already 1 tap away in the top bar, keeping Spacebar wide & centered.)
+        let weights = [1.50f32, 1.00, 4.95, 1.00, 1.55];
         let sum: f32 = weights.iter().sum();
-        let avail = row_w - 5.0 * gx;
+        let avail = row_w - 4.0 * gx;
         let mut bx = row_x;
         let mut push_bottom = |w_idx: usize, label: &str, hint: Option<&'static str>, lp: Option<&'static str>, action: KeyAction, is_fn: bool, is_accent: bool| {
             let w = avail * (weights[w_idx] / sum);
@@ -332,32 +333,57 @@ impl KeyLayout {
         push_bottom(0, sym_lbl, None, None, KeyAction::SwitchPage(sym_target), true, false);
         let left_punct = if page == Page::Sym2 { "<" } else { "," };
         push_bottom(1, left_punct, None, Some(";"), KeyAction::Char(left_punct.into()), true, false);
-        push_bottom(2, "☺", None, None, KeyAction::ToggleEmoji, true, false);
-        push_bottom(3, "", None, None, KeyAction::Space, false, false);
+        push_bottom(2, "", None, None, KeyAction::Space, false, false);
         let right_punct = if page == Page::Sym2 { ">" } else { "." };
-        push_bottom(4, right_punct, Some("?"), Some("?"), KeyAction::Char(right_punct.into()), true, false);
-        push_bottom(5, enter.label(), None, None, KeyAction::Enter, true, true);
+        push_bottom(3, right_punct, Some("?"), Some("?"), KeyAction::Char(right_punct.into()), true, false);
+        push_bottom(4, enter.label(), None, None, KeyAction::Enter, true, true);
 
         KeyLayout { width, height, d, top_bar, body, keys }
     }
 
+    /// Seamless row-first hit-testing: zero dead zones in gaps and edge keys
+    /// extend all the way to the left/right edges of the screen.
     pub fn hit_key(&self, x: f32, y: f32) -> Option<usize> {
-        if !inside(self.body, x, y) {
+        if !inside(self.body, x, y) || self.keys.is_empty() {
             return None;
         }
-        if let Some(i) = self.keys.iter().position(|k| inside(k.rect, x, y)) {
-            return Some(i);
+        // 1. Find the closest row vertically (by distance to each key's vertical span).
+        let mut best_y_dist = f32::MAX;
+        for k in &self.keys {
+            let dy = if y < k.rect.1 {
+                k.rect.1 - y
+            } else if y > k.rect.1 + k.rect.3 {
+                y - (k.rect.1 + k.rect.3)
+            } else {
+                0.0
+            };
+            if dy < best_y_dist {
+                best_y_dist = dy;
+            }
         }
-        // Nearest key fallback for tiny taps in the 4dp gaps between keys (Gboard feel!).
+        // 2. Among keys on that closest row, pick the one closest horizontally.
+        let tol = 2.0 * self.d;
         let mut best: Option<(usize, f32)> = None;
         for (i, k) in self.keys.iter().enumerate() {
-            let cx = (k.rect.0 + k.rect.2 * 0.5).clamp(k.rect.0, k.rect.0 + k.rect.2);
-            let cy = (k.rect.1 + k.rect.3 * 0.5).clamp(k.rect.1, k.rect.1 + k.rect.3);
-            let dx = (x - cx).abs().max(0.0) - k.rect.2 * 0.5;
-            let dy = (y - cy).abs().max(0.0) - k.rect.3 * 0.5;
-            let dist = dx.max(0.0).hypot(dy.max(0.0));
-            if dist <= 12.0 * self.d && best.is_none_or(|(_, bd)| dist < bd) {
-                best = Some((i, dist));
+            let dy = if y < k.rect.1 {
+                k.rect.1 - y
+            } else if y > k.rect.1 + k.rect.3 {
+                y - (k.rect.1 + k.rect.3)
+            } else {
+                0.0
+            };
+            if dy > best_y_dist + tol {
+                continue;
+            }
+            let dx = if x < k.rect.0 {
+                k.rect.0 - x
+            } else if x > k.rect.0 + k.rect.2 {
+                x - (k.rect.0 + k.rect.2)
+            } else {
+                0.0
+            };
+            if best.is_none_or(|(_, bd)| dx < bd) {
+                best = Some((i, dx));
             }
         }
         best.map(|(i, _)| i)
@@ -371,9 +397,9 @@ mod tests {
     #[test]
     fn alpha_layout_hides_number_row_by_default_and_has_digit_hints() {
         let s = Settings::default();
-        let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Done);
-        // 10 + 9 + (1+7+1) + 6 = 34 keys (no separate 10-key number row)
-        assert_eq!(lay.keys.len(), 34);
+        let lay = KeyLayout::build(1080.0, 960.0, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Done);
+        // 10 + 9 + (1+7+1) + 5 = 33 keys (no separate 10-key number row)
+        assert_eq!(lay.keys.len(), 33);
         assert_eq!(lay.keys[0].label, "q");
         assert_eq!(lay.keys[0].hint, Some("1"));
         assert_eq!(lay.keys[0].long_press, Some("1"));
@@ -384,8 +410,8 @@ mod tests {
     #[test]
     fn optional_number_row_adds_10_keys() {
         let s = Settings { number_row: true, ..Settings::default() };
-        let lay = KeyLayout::build(1080.0, 900.0, 3.0, 0.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
-        assert_eq!(lay.keys.len(), 44);
+        let lay = KeyLayout::build(1080.0, 1080.0, 3.0, 144.0, s, Page::Alpha, ShiftMode::Lower, EnterKind::Enter);
+        assert_eq!(lay.keys.len(), 43);
         assert_eq!(lay.keys[0].label, "1");
         assert_eq!(lay.keys[10].label, "q");
         assert_eq!(lay.keys[10].hint, None);
