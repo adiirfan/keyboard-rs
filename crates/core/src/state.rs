@@ -604,10 +604,19 @@ impl KeyboardState {
             if self.settings.haptics { cmds.push(ImeCmd::Vibrate); }
             return;
         }
-        // Remaining space: 3 suggestion slots!
+        // Remaining space: 3 suggestion slots OR ICS quick-punctuation strip (! ? , : ;) when idle!
         let sx = btn_w * 2.0 + 4.0 * d;
         let sw = (layout.width - sx - 42.0 * d).max(1.0);
-        if ev.x >= sx && ev.x < sx + sw && !self.suggestions.is_empty() {
+        if ev.x >= sx && ev.x < sx + sw {
+            if self.suggestions.is_empty() {
+                const QUICK_PUNCT: [&str; 5] = ["!", "?", ",", ":", ";"];
+                let idx = (((ev.x - sx) / (sw / QUICK_PUNCT.len() as f32)) as usize).min(QUICK_PUNCT.len() - 1);
+                cmds.push(ImeCmd::Commit(QUICK_PUNCT[idx].to_string()));
+                if self.settings.haptics { cmds.push(ImeCmd::Vibrate); }
+                if self.settings.sound { cmds.push(ImeCmd::PlaySound(SoundKind::Standard)); }
+                self.last_committed_alnum = false;
+                return;
+            }
             let count = self.suggestions.len().min(3);
             let idx = (((ev.x - sx) / (sw / count as f32)) as usize).min(count - 1);
             self.active.push(ActivePointer {

@@ -11,14 +11,17 @@ use kbd_platform::fonts::Weight;
 use kbd_platform::holo::{self, BLACK, DIVIDER, ROW_LINE, TEXT_QUIET, WHITE};
 use kbd_platform::render::Renderer;
 
-const SURFACE_BG: u32 = 0x070707;
-const TOP_BAR_BG: u32 = 0x0E0E0E;
-const KEY_BG: u32 = 0x1B1B1B;
-const KEY_TOP: u32 = 0x2B2B2B;
-const FN_BG: u32 = 0x121212;
-const FN_TOP: u32 = 0x222222;
-const CARD_BG: u32 = 0x141414;
-const POPUP_BG: u32 = 0x1F1F1F;
+// Authentic Android 4.0 Ice Cream Sandwich (ICS) Holo Dark palette
+const SURFACE_BG: u32 = 0x0A0A0A;
+const TOP_BAR_BG: u32 = 0x1B1B1B;
+const KEY_BG: u32 = 0x4E4E4E;
+const KEY_TOP: u32 = 0x6D6D6D;
+const KEY_BOT: u32 = 0x262626;
+const FN_BG: u32 = 0x222222;
+const FN_TOP: u32 = 0x393939;
+const FN_BOT: u32 = 0x121212;
+const CARD_BG: u32 = 0x161616;
+const POPUP_BG: u32 = 0x282828;
 
 pub const EMOJI_PX: u32 = 64;
 
@@ -53,8 +56,8 @@ pub fn draw_keyboard<F>(
     // Top bar (covers any scrolled list items above body)
     draw_top_bar(gl, r, batch, state, layout, accent, white, quiet);
 
-    // 2dp Holo accent top edge rule
-    batch.rect(Rect::new(0.0, 0.0, layout.width, 2.0 * d), accent, 0.0);
+    // Subtle 1dp top separator line (classic ICS Holo keyboard well border)
+    batch.rect(Rect::new(0.0, 0.0, layout.width, 1.0 * d), Rgba::hex(0x2E2E2E), 0.0);
 
     // Dedicated dark bottom bar clearance (keeps bottom row above Samsung/Android keyboard-hide chevron)
     let nav_y = layout.body.1 + layout.body.3;
@@ -159,30 +162,38 @@ fn draw_top_bar(
     // Divider before suggestions
     batch.rect(Rect::new(tx + btn_w * 2.0, ty + 10.0 * d, 1.0 * d, th - 20.0 * d), Rgba::hex(ROW_LINE), 0.0);
 
-    // 3 Local Previously-Used-Word Suggestions
+    // ICS Holo Blue quick-punctuation strip (! ? , : ;) when idle, or 3 local word suggestions
     let sx = tx + btn_w * 2.0 + 4.0 * d;
     let sw = (tw - sx - 42.0 * d).max(1.0);
     if state.suggestions.is_empty() {
-        let hint = "Local · Offline";
-        let em = 12.0 * d;
-        let hw = r.measure(hint, em, sw, Weight::Light);
-        r.text(gl, batch, hint, sx + (sw - hw) * 0.5, cy + r.ascent(em) * 0.5 - 0.5 * d, em, sw, Rgba::hex(0x666666), Weight::Light);
+        const QUICK_PUNCT: [&str; 5] = ["!", "?", ",", ":", ";"];
+        let slot_w = sw / QUICK_PUNCT.len() as f32;
+        let em = 17.5 * d;
+        let base = cy + r.ascent(em) * 0.5 - 0.5 * d;
+        for (i, p) in QUICK_PUNCT.iter().enumerate() {
+            let x0 = sx + i as f32 * slot_w;
+            if i > 0 {
+                batch.rect(Rect::new(x0, ty + 11.0 * d, 1.0 * d, th - 22.0 * d), Rgba::hex(0x2C2C2C), 0.0);
+            }
+            let pw = r.measure(p, em, slot_w - 4.0 * d, Weight::Regular);
+            r.text(gl, batch, p, x0 + (slot_w - pw) * 0.5, base, em, slot_w, accent, Weight::Regular);
+        }
     } else {
         let count = state.suggestions.len().min(3);
         let slot_w = sw / count as f32;
-        let em = 14.5 * d;
+        let em = 15.0 * d;
         let base = cy + r.ascent(em) * 0.5 - 0.5 * d;
         for (i, word) in state.suggestions.iter().take(count).enumerate() {
             let x0 = sx + i as f32 * slot_w;
             if i > 0 {
-                batch.rect(Rect::new(x0, ty + 11.0 * d, 1.0 * d, th - 22.0 * d), Rgba::hex(ROW_LINE), 0.0);
+                batch.rect(Rect::new(x0, ty + 11.0 * d, 1.0 * d, th - 22.0 * d), Rgba::hex(0x2C2C2C), 0.0);
             }
-            let weight = if i == 0 { Weight::Medium } else { Weight::Regular };
-            let col = if i == 0 { white } else { quiet };
+            let weight = if i == 0 { Weight::Bold } else { Weight::Regular };
+            let col = if i == 0 { accent } else { accent.with_alpha(0.78) };
             let ww = r.measure(word, em, slot_w - 10.0 * d, weight);
             r.text(gl, batch, word, x0 + (slot_w - ww) * 0.5, base, em, slot_w - 10.0 * d, col, weight);
             if i == 0 && !state.current_word.is_empty() {
-                batch.rect(Rect::new(x0 + 12.0 * d, ty + th - 3.0 * d, slot_w - 24.0 * d, 2.0 * d), accent, 0.0);
+                batch.rect(Rect::new(x0 + 12.0 * d, ty + th - 2.5 * d, slot_w - 24.0 * d, 2.0 * d), accent, 0.0);
             }
         }
     }
@@ -208,32 +219,44 @@ fn draw_keys_panel(
     for (idx, k) in layout.keys.iter().enumerate() {
         let (kx, ky, kw, kh) = k.rect;
         let is_pressed = pressed.contains(&idx);
-        let rad = 4.5 * d;
+        let rad = 2.5 * d;
+        let is_fn_style = k.is_fn || matches!(k.action, KeyAction::Space | KeyAction::Enter);
 
-        if k.is_accent && k.action == KeyAction::Enter {
-            let bg = if is_pressed { accent.with_alpha(0.75) } else { accent };
-            batch.rect(Rect::new(kx, ky, kw, kh), bg, rad);
-        } else if is_pressed {
-            batch.rect(Rect::new(kx, ky, kw, kh), accent.with_alpha(0.32), rad);
-            batch.rect(Rect::new(kx, ky, kw, 2.0 * d), accent, 0.0);
+        if is_pressed {
+            batch.rect(Rect::new(kx, ky, kw, kh), accent.with_alpha(0.85), rad);
+            batch.rect(Rect::new(kx + 1.0 * d, ky, kw - 2.0 * d, 1.0 * d), white.with_alpha(0.35), 0.0);
         } else {
-            let bg = if k.is_fn { Rgba::hex(FN_BG) } else { Rgba::hex(KEY_BG) };
-            let top = if k.is_fn { Rgba::hex(FN_TOP) } else { Rgba::hex(KEY_TOP) };
+            let bg = if is_fn_style { Rgba::hex(FN_BG) } else { Rgba::hex(KEY_BG) };
+            let top = if is_fn_style { Rgba::hex(FN_TOP) } else { Rgba::hex(KEY_TOP) };
+            let bot = if is_fn_style { Rgba::hex(FN_BOT) } else { Rgba::hex(KEY_BOT) };
             batch.rect(Rect::new(kx, ky, kw, kh), bg, rad);
-            batch.rect(Rect::new(kx + 1.0 * d, ky, kw - 2.0 * d, 1.0 * d), top, 0.0);
-            if k.is_accent {
-                batch.rect(Rect::new(kx + 6.0 * d, ky + kh - 3.0 * d, kw - 12.0 * d, 2.0 * d), accent, 0.0);
+            // Classic ICS top bevel + bottom drop edge
+            batch.rect(Rect::new(kx + 1.0 * d, ky, kw - 2.0 * d, 1.2 * d), top, 0.0);
+            batch.rect(Rect::new(kx + 1.0 * d, ky + kh - 1.5 * d, kw - 2.0 * d, 1.5 * d), bot, 0.0);
+            if k.is_accent && k.action == KeyAction::Shift {
+                batch.rect(Rect::new(kx + 6.0 * d, ky + kh - 3.5 * d, kw - 12.0 * d, 2.5 * d), accent, 0.0);
             }
         }
 
         let cx = kx + kw * 0.5;
         let cy = ky + kh * 0.5;
 
-        // Subtle Gboard top-right digit/symbol hint (e.g. 1..0 on q..p)
+        // Classic ICS top-right dark digit hint (1..0 on q..p)
         if let Some(hint) = k.hint {
             let em_h = 9.5 * d;
-            let hw = r.measure(hint, em_h, 14.0 * d, Weight::Regular);
-            r.text(gl, batch, hint, kx + kw - hw - 3.5 * d, ky + 11.5 * d, em_h, 14.0 * d, Rgba::hex(0x767676), Weight::Regular);
+            let hw = r.measure(hint, em_h, 14.0 * d, Weight::Bold);
+            let hcol = if is_pressed { white.with_alpha(0.9) } else { Rgba::hex(0x1D1D1D) };
+            r.text(gl, batch, hint, kx + kw - hw - 3.0 * d, ky + 11.0 * d, em_h, 14.0 * d, hcol, Weight::Bold);
+        }
+
+        // Classic ICS subtle triple-dot long-press indicator in bottom-right corner on `.` and Enter
+        if matches!(k.action, KeyAction::Enter) || (k.is_fn && k.label == ".") {
+            let dot_col = Rgba::hex(0x707070);
+            let dot_y = ky + kh - 5.0 * d;
+            for di in 0..3 {
+                let dx = kx + kw - (11.0 - di as f32 * 3.0) * d;
+                batch.rect(Rect::new(dx, dot_y, 1.6 * d, 1.6 * d), dot_col, 0.0);
+            }
         }
 
         match &k.action {
@@ -242,32 +265,34 @@ fn draw_keys_panel(
                 draw_shift_icon(batch, cx, cy, d, col, state.shift);
             }
             KeyAction::Backspace => {
-                draw_backspace_icon(batch, cx, cy, d, if is_pressed { white } else { Rgba::hex(0xCCCCCC) });
+                draw_backspace_icon(batch, cx, cy, d, white);
             }
             KeyAction::ToggleEmoji => {
-                draw_smiley_icon(batch, cx, cy, 8.5 * d, d, if is_pressed { accent } else { quiet });
+                draw_smiley_icon(batch, cx, cy, 8.5 * d, d, if is_pressed { white } else { Rgba::hex(0xC8C8C8) });
             }
             KeyAction::Space => {
-                // Subtle Holo accent bar centered at bottom of spacebar
-                batch.rect(Rect::new(cx - 18.0 * d, ky + kh - 6.0 * d, 36.0 * d, 2.0 * d), accent.with_alpha(0.85), 1.0 * d);
+                // Authentic clean ICS dark spacebar (no bright bar at rest; subtle glow when pressed)
+                if is_pressed {
+                    batch.rect(Rect::new(cx - 20.0 * d, ky + kh - 5.0 * d, 40.0 * d, 2.0 * d), white, 1.0 * d);
+                }
             }
             KeyAction::Enter => {
                 if k.label == "↵" {
-                    draw_enter_icon(batch, cx, cy, d, Rgba::hex(BLACK));
+                    draw_enter_icon(batch, cx, cy, d, white);
                 } else {
                     let em = 11.5 * d;
                     let tw = r.measure(&k.label, em, kw - 6.0 * d, Weight::Bold);
-                    r.text(gl, batch, &k.label, cx - tw * 0.5, cy + r.ascent(em) * 0.5 - 0.5 * d, em, kw - 6.0 * d, Rgba::hex(BLACK), Weight::Bold);
+                    r.text(gl, batch, &k.label, cx - tw * 0.5, cy + r.ascent(em) * 0.5 - 0.5 * d, em, kw - 6.0 * d, white, Weight::Bold);
                 }
             }
             KeyAction::SwitchPage(_) => {
                 let em = 12.5 * d;
-                let tw = r.measure(&k.label, em, kw - 4.0 * d, Weight::Medium);
-                r.text(gl, batch, &k.label, cx - tw * 0.5, cy + r.ascent(em) * 0.5 - 0.5 * d, em, kw - 4.0 * d, Rgba::hex(0xCCCCCC), Weight::Medium);
+                let tw = r.measure(&k.label, em, kw - 4.0 * d, Weight::Bold);
+                r.text(gl, batch, &k.label, cx - tw * 0.5, cy + r.ascent(em) * 0.5 - 0.5 * d, em, kw - 4.0 * d, white, Weight::Bold);
             }
             KeyAction::Char(_) => {
-                let em = if k.is_fn { 19.0 * d } else { 21.0 * d };
-                let weight = if k.is_fn { Weight::Regular } else { Weight::Light };
+                let em = if k.is_fn { 20.0 * d } else { 22.0 * d };
+                let weight = Weight::Medium;
                 let tw = r.measure(&k.label, em, kw - 4.0 * d, weight);
                 r.text(gl, batch, &k.label, cx - tw * 0.5, cy + r.ascent(em) * 0.5 - 0.5 * d, em, kw - 4.0 * d, white, weight);
             }
@@ -473,20 +498,23 @@ fn draw_shift_icon(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba, mode:
 }
 
 fn draw_backspace_icon(batch: &mut Batch, cx: f32, cy: f32, d: f32, col: Rgba) {
-    let t = 1.7 * d;
-    let tip = (cx - 10.0 * d, cy);
-    let tl = (cx - 4.0 * d, cy - 6.5 * d);
-    let tr = (cx + 9.5 * d, cy - 6.5 * d);
-    let br = (cx + 9.5 * d, cy + 6.5 * d);
-    let bl = (cx - 4.0 * d, cy + 6.5 * d);
-    holo::stroke(batch, tip, tl, t, col);
-    holo::stroke(batch, tl, tr, t, col);
-    holo::stroke(batch, tr, br, t, col);
-    holo::stroke(batch, br, bl, t, col);
-    holo::stroke(batch, bl, tip, t, col);
-    // Inner X
-    holo::stroke(batch, (cx - 0.5 * d, cy - 3.0 * d), (cx + 5.5 * d, cy + 3.0 * d), t, col);
-    holo::stroke(batch, (cx + 5.5 * d, cy - 3.0 * d), (cx - 0.5 * d, cy + 3.0 * d), t, col);
+    // Classic ICS solid white backspace badge with dark X inside
+    let h = 13.0 * d;
+    let body_x = cx - 4.0 * d;
+    let body_w = 13.5 * d;
+    batch.rect(Rect::new(body_x, cy - h * 0.5, body_w, h), col, 1.5 * d);
+    // Left-pointing triangular tip via stacked horizontal slices
+    for step in 0..7 {
+        let frac = step as f32 / 6.0;
+        let sx = cx - 10.0 * d + frac * 6.5 * d;
+        let sh = (h * frac).max(1.5 * d);
+        batch.rect(Rect::new(sx, cy - sh * 0.5, 1.6 * d, sh), col, 0.0);
+    }
+    // Crisp dark X inside the white badge
+    let dark = Rgba::hex(FN_BG);
+    let t = 1.9 * d;
+    holo::stroke(batch, (cx - 0.5 * d, cy - 3.2 * d), (cx + 5.8 * d, cy + 3.2 * d), t, dark);
+    holo::stroke(batch, (cx + 5.8 * d, cy - 3.2 * d), (cx - 0.5 * d, cy + 3.2 * d), t, dark);
 }
 
 fn draw_smiley_icon(batch: &mut Batch, cx: f32, cy: f32, r: f32, d: f32, col: Rgba) {
