@@ -231,25 +231,49 @@ impl KeyboardState {
         self.clips.push(text)
     }
 
-    pub fn next_timer_ms(&self, now: Instant) -> Option<u64> {
+    pub fn on_window_hidden(&mut self) {
+        self.active.clear();
+        self.glide_path.clear();
+        self.gliding = false;
+        self.last_glide_chars = 0;
+        self.scroll_drag = None;
+        self.toast = None;
+    }
+
+    pub fn next_timer_ms(&self, layout: Option<&KeyLayout>, now: Instant) -> Option<u64> {
         let mut soonest: Option<u64> = None;
         for p in &self.active {
-            if !p.long_fired {
+            if p.suggestion_idx.is_some() {
+                if !p.long_fired {
+                    let target = p.down_at + Duration::from_millis(550);
+                    let rem = target.saturating_duration_since(now).as_millis() as u64;
+                    soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
+                }
+                continue;
+            }
+            let Some(lay) = layout else { continue };
+            let Some(kidx) = p.key_idx else { continue };
+            let Some(key) = lay.keys.get(kidx) else { continue };
+            if key.action == KeyAction::Backspace {
+                if !p.word_swiped {
+                    let target = if !p.long_fired {
+                        p.down_at + Duration::from_millis(REPEAT_DELAY_MS)
+                    } else {
+                        p.last_repeat + Duration::from_millis(REPEAT_STEP_MS)
+                    };
+                    let rem = target.saturating_duration_since(now).as_millis() as u64;
+                    soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
+                }
+            } else if key.long_press.is_some() && !p.long_fired && !p.moved_away && !self.gliding {
                 let target = p.down_at + Duration::from_millis(LONG_PRESS_MS);
-                let rem = target.saturating_duration_since(now).as_millis() as u64;
-                soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
-            } else {
-                let target = p.last_repeat + Duration::from_millis(REPEAT_STEP_MS);
                 let rem = target.saturating_duration_since(now).as_millis() as u64;
                 soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
             }
         }
         if let Some((_, at)) = &self.toast {
             let target = *at + Duration::from_millis(TOAST_MS);
-            if target > now {
-                let rem = target.saturating_duration_since(now).as_millis() as u64;
-                soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
-            }
+            let rem = target.saturating_duration_since(now).as_millis() as u64;
+            soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
         }
         soonest
     }
@@ -941,7 +965,23 @@ mod tests {
         let t0 = Instant::now();
         st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Down, x: q.0 + q.2 / 2.0, y: q.1 + q.3 / 2.0, t: t0 });
         st.tick(&lay, t0 + Duration::from_millis(320));
+        // After non-Backspace long-press has fired, no repeat timer should keep waking the thread.
+        assert_eq!(st.next_timer_ms(Some(&lay), t0 + Duration::from_millis(320)), None);
         let cmds = st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Up, x: q.0 + q.2 / 2.0, y: q.1 + q.3 / 2.0, t: t0 + Duration::from_millis(350) });
         assert!(cmds.contains(&ImeCmd::Commit("1".into())));
+    }
+
+    #[test]
+    fn window_hidden_clears_timers_and_active_touches() {
+        let mut st = KeyboardState::new(Settings::default(), LocalDict::default(), ClipboardStore::default(), RecentEmoji::default());
+        st.on_start_input(0, "");
+        let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, st.settings, st.page, st.shift, st.enter);
+        let q = lay.keys[0].rect;
+        let t0 = Instant::now();
+        st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Down, x: q.0 + q.2 / 2.0, y: q.1 + q.3 / 2.0, t: t0 });
+        assert!(st.next_timer_ms(Some(&lay), t0).is_some());
+        st.on_window_hidden();
+        assert_eq!(st.next_timer_ms(Some(&lay), t0), None);
+        assert!(st.pressed_keys().is_empty());
     }
 }

@@ -39,6 +39,7 @@ enum Msg {
         bottom_inset: f32,
     },
     SurfaceDestroyed(Arc<(Mutex<bool>, Condvar)>),
+    WindowHidden,
     StartInput {
         ime_action: i32,
         before_cursor: String,
@@ -100,11 +101,16 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
     let mut dirty = false;
 
     loop {
+        let can_render = !window.is_null() && gfx.as_ref().is_some_and(|g| g.has_surface());
         let msgs: Vec<Msg> = {
             let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
-            if q.is_empty() && !dirty {
-                let wait = state.next_timer_ms(Instant::now());
+            if q.is_empty() && (!dirty || !can_render) {
+                let wait = if can_render {
+                    state.next_timer_ms(last_layout.as_ref(), Instant::now())
+                } else {
+                    None
+                };
                 q = match wait {
                     Some(ms) => cv.wait_timeout(q, Duration::from_millis(ms.max(8))).unwrap().0,
                     None => cv.wait(q).unwrap(),
@@ -176,10 +182,19 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         unsafe { ndk_sys::ANativeWindow_release(window) };
                         window = std::ptr::null_mut();
                     }
+                    state.on_window_hidden();
+                    dirty = false;
                     let (lock, cv) = &*ack;
                     let mut done = lock.lock().unwrap();
                     *done = true;
                     cv.notify_all();
+                }
+                Msg::WindowHidden => {
+                    if let Some(g) = gfx.as_mut() {
+                        g.suspend();
+                    }
+                    state.on_window_hidden();
+                    dirty = false;
                 }
                 Msg::StartInput { ime_action, before_cursor } => {
                     let settings = std::fs::read_to_string(data_dir.join("settings.txt"))
@@ -269,10 +284,17 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
 
                     r.draw(g.gl(), &batch, screen);
                     if let Err(e) = g.swap() {
-                        log::error!("IME swap failed: {e}, recreating EGL surface");
+                        log::error!("IME swap failed: {e}, recreating EGL surface once");
                         if unsafe { g.resume(window) }.is_ok() {
-                            dirty = true;
+                            r.draw(g.gl(), &batch, screen);
+                            if let Err(e2) = g.swap() {
+                                log::error!("IME swap retry failed: {e2}, suspending until next show");
+                                g.suspend();
+                            }
+                        } else {
+                            g.suspend();
                         }
+                        dirty = false;
                     } else {
                         dirty = r.wants_redraw();
                     }
@@ -472,6 +494,14 @@ pub extern "system" fn Java_dev_keyboardrs_app_HoloImeService_nativeSurfaceDestr
     if !*guard {
         let _ = cv.wait_timeout(guard, Duration::from_millis(250));
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_keyboardrs_app_HoloImeService_nativeWindowHidden<'l>(
+    _env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+) {
+    send(Msg::WindowHidden);
 }
 
 #[unsafe(no_mangle)]

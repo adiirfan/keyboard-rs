@@ -218,6 +218,12 @@ public class HoloImeService extends InputMethodService {
     }
 
     @Override
+    public void onWindowHidden() {
+        super.onWindowHidden();
+        nativeWindowHidden();
+    }
+
+    @Override
     public boolean onEvaluateFullscreenMode() {
         // Never cover the app with Android's white fullscreen extract box on unfolded / landscape screens.
         return false;
@@ -441,6 +447,7 @@ public class HoloImeService extends InputMethodService {
     public static native void nativeSurfaceReady(Surface surface, int bottomInset);
     public static native void nativeSurfaceResized(int bottomInset);
     public static native void nativeSurfaceDestroyed();
+    public static native void nativeWindowHidden();
     public static native void nativeStartInput(int imeAction, String beforeCursor);
     public static native void nativeTouch(int pointerId, int kind, float x, float y);
     public static native void nativeClipboardChanged(String text);
