@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.TypedValue;
@@ -145,6 +146,22 @@ public class SettingsActivity extends Activity {
         addActionRow("Clear clipboard history", "Erase all saved local clipboard items", 0xFFFF6B6B, () -> {
             HoloImeService.nativeClearClips();
             Toast.makeText(this, "Local clipboard cleared", Toast.LENGTH_SHORT).show();
+        });
+
+        // Updates (keeps zero INTERNET permission by opening GitHub Releases in browser)
+        addSection("UPDATES", accent);
+        String ver = "0.2.1";
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (v != null && !v.isEmpty()) ver = v;
+        } catch (Exception ignored) {}
+        addActionRow("Check for updates", "Holo Keyboard v" + ver + " · Open GitHub Releases in browser (zero network permission)", accent, () -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/adiirfan/keyboard-rs/releases/latest"));
+                startActivity(i);
+            } catch (RuntimeException e) {
+                Toast.makeText(this, "No browser found to open GitHub Releases", Toast.LENGTH_SHORT).show();
+            }
         });
 
         setContentView(scroll);

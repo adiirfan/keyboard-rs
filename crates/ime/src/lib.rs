@@ -35,7 +35,10 @@ enum Msg {
         window: usize, // *mut ANativeWindow (already acquired via ANativeWindow_fromSurface)
         bottom_inset: f32,
     },
-    SurfaceDestroyed,
+    SurfaceResized {
+        bottom_inset: f32,
+    },
+    SurfaceDestroyed(Arc<(Mutex<bool>, Condvar)>),
     StartInput {
         ime_action: i32,
         before_cursor: String,
@@ -136,7 +139,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                 Msg::SurfaceReady { window: ptr, bottom_inset: ins } => {
                     bottom_inset = ins.max(0.0);
                     let new_win = ptr as *mut ANativeWindow;
-                    if !window.is_null() && window != new_win {
+                    if !window.is_null() {
+                        if let Some(g) = gfx.as_mut() {
+                            g.suspend();
+                        }
                         unsafe { ndk_sys::ANativeWindow_release(window) };
                     }
                     window = new_win;
@@ -151,7 +157,18 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         dirty = true;
                     }
                 }
-                Msg::SurfaceDestroyed => {
+                Msg::SurfaceResized { bottom_inset: ins } => {
+                    bottom_inset = ins.max(0.0);
+                    if !window.is_null() {
+                        if let Some(g) = gfx.as_mut() {
+                            if !g.has_surface() {
+                                let _ = unsafe { g.resume(window) };
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+                Msg::SurfaceDestroyed(ack) => {
                     if let Some(g) = gfx.as_mut() {
                         g.suspend();
                     }
@@ -159,6 +176,10 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                         unsafe { ndk_sys::ANativeWindow_release(window) };
                         window = std::ptr::null_mut();
                     }
+                    let (lock, cv) = &*ack;
+                    let mut done = lock.lock().unwrap();
+                    *done = true;
+                    cv.notify_all();
                 }
                 Msg::StartInput { ime_action, before_cursor } => {
                     let settings = std::fs::read_to_string(data_dir.join("settings.txt"))
@@ -248,9 +269,13 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
 
                     r.draw(g.gl(), &batch, screen);
                     if let Err(e) = g.swap() {
-                        log::error!("IME swap failed: {e}");
+                        log::error!("IME swap failed: {e}, recreating EGL surface");
+                        if unsafe { g.resume(window) }.is_ok() {
+                            dirty = true;
+                        }
+                    } else {
+                        dirty = r.wants_redraw();
                     }
-                    dirty = r.wants_redraw();
                 } else {
                     dirty = false;
                 }
@@ -424,11 +449,29 @@ pub extern "system" fn Java_dev_keyboardrs_app_HoloImeService_nativeSurfaceReady
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_keyboardrs_app_HoloImeService_nativeSurfaceResized<'l>(
+    _env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    bottom_inset: jint,
+) {
+    send(Msg::SurfaceResized { bottom_inset: bottom_inset.max(0) as f32 });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_keyboardrs_app_HoloImeService_nativeSurfaceDestroyed<'l>(
     _env: EnvUnowned<'l>,
     _class: JClass<'l>,
 ) {
-    send(Msg::SurfaceDestroyed);
+    if ENGINE.get().is_none() {
+        return;
+    }
+    let ack = Arc::new((Mutex::new(false), Condvar::new()));
+    send(Msg::SurfaceDestroyed(ack.clone()));
+    let (lock, cv) = &*ack;
+    let guard = lock.lock().unwrap();
+    if !*guard {
+        let _ = cv.wait_timeout(guard, Duration::from_millis(250));
+    }
 }
 
 #[unsafe(no_mangle)]

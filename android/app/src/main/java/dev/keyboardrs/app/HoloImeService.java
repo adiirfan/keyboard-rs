@@ -8,6 +8,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.SurfaceTexture;
 import android.inputmethodservice.InputMethodService;
 import android.media.AudioManager;
 import android.os.Build;
@@ -19,8 +20,7 @@ import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -31,13 +31,15 @@ import android.widget.FrameLayout;
 import java.nio.ByteBuffer;
 import java.text.BreakIterator;
 
-/** Thin Android InputMethodService hosting a direct OpenGL ES 3.0 SurfaceView driven by Rust.
+/** Thin Android InputMethodService hosting a direct OpenGL ES 3.0 TextureView driven by Rust.
  *  100% local-only — zero network permissions. */
 public class HoloImeService extends InputMethodService {
     static { System.loadLibrary("keyboard"); }
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private SurfaceView surfaceView;
+    private TextureView textureView;
+    private Surface glSurface = null;
+    private SurfaceTexture boundTexture = null;
     private ClipboardManager clipboard;
     private Vibrator vibrator;
     private AudioManager audioManager;
@@ -69,8 +71,40 @@ public class HoloImeService extends InputMethodService {
         if (clipboard != null) {
             try { clipboard.removePrimaryClipChangedListener(clipListener); } catch (RuntimeException ignored) {}
         }
-        nativeSurfaceDestroyed();
+        detachSurface();
         super.onDestroy();
+    }
+
+    private void attachSurfaceTexture(SurfaceTexture st) {
+        if (st == null) return;
+        if (glSurface != null) {
+            nativeSurfaceDestroyed();
+            try { glSurface.release(); } catch (Throwable ignored) {}
+            glSurface = null;
+        }
+        boundTexture = st;
+        glSurface = new Surface(st);
+        nativeSurfaceReady(glSurface, bottomInsetPx);
+    }
+
+    private void detachSurface() {
+        nativeSurfaceDestroyed();
+        if (glSurface != null) {
+            try { glSurface.release(); } catch (Throwable ignored) {}
+            glSurface = null;
+        }
+        boundTexture = null;
+    }
+
+    private void ensureSurfaceActive() {
+        if (textureView != null && textureView.isAvailable()) {
+            SurfaceTexture st = textureView.getSurfaceTexture();
+            if (st != null && (st != boundTexture || glSurface == null || !glSurface.isValid())) {
+                attachSurfaceTexture(st);
+            } else {
+                nativeSurfaceResized(bottomInsetPx);
+            }
+        }
     }
 
     private int defaultNavBarPx() {
@@ -102,7 +136,7 @@ public class HoloImeService extends InputMethodService {
             return v.onApplyWindowInsets(insets);
         });
 
-        surfaceView = new SurfaceView(this) {
+        textureView = new TextureView(this) {
             @Override
             public boolean onTouchEvent(MotionEvent ev) {
                 int action = ev.getActionMasked();
@@ -137,35 +171,50 @@ public class HoloImeService extends InputMethodService {
                 return super.onTouchEvent(ev);
             }
         };
-        surfaceView.setLayoutParams(new FrameLayout.LayoutParams(
+        textureView.setOpaque(true);
+        textureView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
-        surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
+        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
-            public void surfaceCreated(SurfaceHolder holder) {
-                nativeSurfaceReady(holder.getSurface(), bottomInsetPx);
+            public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
+                attachSurfaceTexture(st);
             }
             @Override
-            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                nativeSurfaceReady(holder.getSurface(), bottomInsetPx);
+            public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {
+                if (st != boundTexture || glSurface == null || !glSurface.isValid()) {
+                    attachSurfaceTexture(st);
+                } else {
+                    nativeSurfaceResized(bottomInsetPx);
+                }
             }
             @Override
-            public void surfaceDestroyed(SurfaceHolder holder) {
-                nativeSurfaceDestroyed();
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                detachSurface();
+                return true;
             }
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture st) {}
         });
-        root.addView(surfaceView);
+        root.addView(textureView);
         return root;
     }
 
     private void updateSurfaceHeight() {
-        if (surfaceView == null) return;
+        if (textureView == null) return;
         float density = getResources().getDisplayMetrics().density;
         int heightPx = nativeComputeHeight(getFilesDir().getAbsolutePath(), density, bottomInsetPx);
-        ViewGroup.LayoutParams lp = surfaceView.getLayoutParams();
+        ViewGroup.LayoutParams lp = textureView.getLayoutParams();
         if (lp != null && lp.height != heightPx) {
             lp.height = heightPx;
-            surfaceView.setLayoutParams(lp);
+            textureView.setLayoutParams(lp);
         }
+    }
+
+    @Override
+    public void onWindowShown() {
+        super.onWindowShown();
+        updateSurfaceHeight();
+        ensureSurfaceActive();
     }
 
     @Override
@@ -190,6 +239,7 @@ public class HoloImeService extends InputMethodService {
             initialized = true;
         }
         updateSurfaceHeight();
+        ensureSurfaceActive();
         capturePrimaryClip();
 
         int action = 0;
@@ -389,6 +439,7 @@ public class HoloImeService extends InputMethodService {
     public static native void nativeInit(HoloImeService service, String dataDir, float density);
     public static native int nativeComputeHeight(String dataDir, float density, int bottomInset);
     public static native void nativeSurfaceReady(Surface surface, int bottomInset);
+    public static native void nativeSurfaceResized(int bottomInset);
     public static native void nativeSurfaceDestroyed();
     public static native void nativeStartInput(int imeAction, String beforeCursor);
     public static native void nativeTouch(int pointerId, int kind, float x, float y);
