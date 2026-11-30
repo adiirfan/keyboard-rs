@@ -150,7 +150,7 @@ public class SettingsActivity extends Activity {
 
         // Updates (keeps zero INTERNET permission by opening GitHub Releases in browser)
         addSection("UPDATES", accent);
-        String ver = "0.2.2";
+        String ver = "0.2.3";
         try {
             String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (v != null && !v.isEmpty()) ver = v;
