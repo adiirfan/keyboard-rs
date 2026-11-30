@@ -1,6 +1,7 @@
 package dev.keyboardrs.app;
 
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -35,6 +36,12 @@ import java.text.BreakIterator;
  *  100% local-only — zero network permissions. */
 public class HoloImeService extends InputMethodService {
     static { System.loadLibrary("keyboard"); }
+
+    private static final int INPUT_FLAG_NO_LEARNING    = 1 << 0;
+    private static final int INPUT_FLAG_NO_SUGGESTIONS = 1 << 1;
+    private static final int INPUT_FLAG_NO_AUTO_CAP    = 1 << 2;
+    private static final int INPUT_FLAG_NUMERIC        = 1 << 3;
+    private static final String EXTRA_IS_SENSITIVE     = "android.content.extra.IS_SENSITIVE";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextureView textureView;
@@ -249,20 +256,61 @@ public class HoloImeService extends InputMethodService {
         capturePrimaryClip();
 
         int action = 0;
+        int inputFlags = 0;
+        boolean sensitiveField = false;
         if (info != null) {
             boolean noEnterAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
             boolean multiLine = (info.inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
             if (!noEnterAction && !multiLine) {
                 action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
             }
+
+            int inputClass = info.inputType & InputType.TYPE_MASK_CLASS;
+            int variation = info.inputType & InputType.TYPE_MASK_VARIATION;
+
+            boolean isTextPassword = inputClass == InputType.TYPE_CLASS_TEXT && (
+                    variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            );
+            boolean isNumberPassword = inputClass == InputType.TYPE_CLASS_NUMBER
+                    && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+            boolean noPersonalizedLearning =
+                    (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+
+            if (isTextPassword || isNumberPassword) {
+                sensitiveField = true;
+                inputFlags |= INPUT_FLAG_NO_LEARNING | INPUT_FLAG_NO_SUGGESTIONS | INPUT_FLAG_NO_AUTO_CAP;
+            }
+            if (noPersonalizedLearning) {
+                sensitiveField = true;
+                inputFlags |= INPUT_FLAG_NO_LEARNING;
+            }
+            if (inputClass == InputType.TYPE_CLASS_TEXT) {
+                if ((info.inputType & InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) {
+                    inputFlags |= INPUT_FLAG_NO_SUGGESTIONS;
+                }
+                if (variation == InputType.TYPE_TEXT_VARIATION_URI
+                        || variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                        || variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) {
+                    inputFlags |= INPUT_FLAG_NO_SUGGESTIONS | INPUT_FLAG_NO_AUTO_CAP;
+                }
+            }
+            if (inputClass == InputType.TYPE_CLASS_NUMBER
+                    || inputClass == InputType.TYPE_CLASS_PHONE
+                    || inputClass == InputType.TYPE_CLASS_DATETIME) {
+                inputFlags |= INPUT_FLAG_NUMERIC | INPUT_FLAG_NO_SUGGESTIONS | INPUT_FLAG_NO_AUTO_CAP;
+            }
         }
         String before = "";
-        InputConnection ic = getCurrentInputConnection();
-        if (ic != null) {
-            CharSequence cs = ic.getTextBeforeCursor(80, 0);
-            if (cs != null) before = cs.toString();
+        if (!sensitiveField && (inputFlags & INPUT_FLAG_NO_SUGGESTIONS) == 0) {
+            InputConnection ic = getCurrentInputConnection();
+            if (ic != null) {
+                CharSequence cs = ic.getTextBeforeCursor(80, 0);
+                if (cs != null) before = cs.toString();
+            }
         }
-        nativeStartInput(action, before);
+        nativeStartInput(action, inputFlags, before);
     }
 
     @Override
@@ -277,6 +325,11 @@ public class HoloImeService extends InputMethodService {
             if (!clipboard.hasPrimaryClip()) return;
             ClipData cd = clipboard.getPrimaryClip();
             if (cd != null && cd.getItemCount() > 0) {
+                ClipDescription desc = cd.getDescription();
+                if (desc != null && desc.getExtras() != null
+                        && desc.getExtras().getBoolean(EXTRA_IS_SENSITIVE, false)) {
+                    return;
+                }
                 CharSequence txt = cd.getItemAt(0).coerceToText(this);
                 if (txt != null && txt.length() > 0) {
                     nativeClipboardChanged(txt.toString());
@@ -448,7 +501,7 @@ public class HoloImeService extends InputMethodService {
     public static native void nativeSurfaceResized(int bottomInset);
     public static native void nativeSurfaceDestroyed();
     public static native void nativeWindowHidden();
-    public static native void nativeStartInput(int imeAction, String beforeCursor);
+    public static native void nativeStartInput(int imeAction, int inputFlags, String beforeCursor);
     public static native void nativeTouch(int pointerId, int kind, float x, float y);
     public static native void nativeClipboardChanged(String text);
     public static native void nativeReloadSettings();

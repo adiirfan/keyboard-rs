@@ -16,6 +16,12 @@ const REPEAT_STEP_MS: u64 = 55;
 const DOUBLE_TAP_MS: u64 = 340;
 const TOAST_MS: u64 = 1600;
 
+/// Bitflags describing the active Android `EditorInfo` input field.
+pub const INPUT_FLAG_NO_LEARNING: u32 = 1 << 0;
+pub const INPUT_FLAG_NO_SUGGESTIONS: u32 = 1 << 1;
+pub const INPUT_FLAG_NO_AUTO_CAP: u32 = 1 << 2;
+pub const INPUT_FLAG_NUMERIC: u32 = 1 << 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Keys,
@@ -102,6 +108,7 @@ pub struct KeyboardState {
     pub page: Page,
     pub shift: ShiftMode,
     pub enter: EnterKind,
+    pub input_flags: u32,
     pub emoji_cat: EmojiCategory,
     pub clip_scroll: f32,
     pub emoji_scroll: f32,
@@ -133,6 +140,7 @@ impl KeyboardState {
             page: Page::Alpha,
             shift: if settings.auto_cap { ShiftMode::Once } else { ShiftMode::Lower },
             enter: EnterKind::Enter,
+            input_flags: 0,
             emoji_cat: EmojiCategory::Recent,
             clip_scroll: 0.0,
             emoji_scroll: 0.0,
@@ -153,17 +161,40 @@ impl KeyboardState {
         st
     }
 
+    pub fn learning_disabled(&self) -> bool {
+        (self.input_flags & INPUT_FLAG_NO_LEARNING) != 0
+    }
+
+    pub fn suggestions_disabled(&self) -> bool {
+        (self.input_flags & INPUT_FLAG_NO_SUGGESTIONS) != 0
+    }
+
+    pub fn auto_cap_enabled(&self) -> bool {
+        self.settings.auto_cap && (self.input_flags & INPUT_FLAG_NO_AUTO_CAP) == 0
+    }
+
     /// Called when Android binds the keyboard to a new text field (`onStartInputView`).
-    pub fn on_start_input(&mut self, ime_action: i32, text_before_cursor: &str) {
+    pub fn on_start_input(&mut self, ime_action: i32, input_flags: u32, text_before_cursor: &str) {
         self.enter = EnterKind::from_ime_action(ime_action);
+        self.input_flags = input_flags;
         self.panel = Panel::Keys;
-        self.page = Page::Alpha;
+        self.page = if (input_flags & INPUT_FLAG_NUMERIC) != 0 { Page::Sym1 } else { Page::Alpha };
         self.active.clear();
         self.glide_path.clear();
         self.gliding = false;
         self.last_glide_chars = 0;
         self.scroll_drag = None;
-        self.sync_context(text_before_cursor);
+        if self.suggestions_disabled() {
+            self.current_word.clear();
+            self.prev_word = None;
+            self.suggestions.clear();
+            self.last_committed_alnum = false;
+            if self.shift != ShiftMode::CapsLock {
+                self.shift = if self.auto_cap_enabled() { ShiftMode::Once } else { ShiftMode::Lower };
+            }
+        } else {
+            self.sync_context(text_before_cursor);
+        }
     }
 
     pub fn sync_context(&mut self, before: &str) {
@@ -187,17 +218,25 @@ impl KeyboardState {
         self.prev_word = prev;
         self.last_committed_alnum = before.chars().next_back().is_some_and(char::is_alphanumeric);
 
-        if self.settings.auto_cap && self.shift != ShiftMode::CapsLock {
-            let t = before.trim_end();
-            let sentence_start = t.is_empty()
-                || (before.ends_with(' ') && (t.ends_with('.') || t.ends_with('!') || t.ends_with('?')))
-                || before.ends_with('\n');
-            self.shift = if sentence_start { ShiftMode::Once } else { ShiftMode::Lower };
+        if self.shift != ShiftMode::CapsLock {
+            if self.auto_cap_enabled() {
+                let t = before.trim_end();
+                let sentence_start = t.is_empty()
+                    || (before.ends_with(' ') && (t.ends_with('.') || t.ends_with('!') || t.ends_with('?')))
+                    || before.ends_with('\n');
+                self.shift = if sentence_start { ShiftMode::Once } else { ShiftMode::Lower };
+            } else {
+                self.shift = ShiftMode::Lower;
+            }
         }
         self.refresh_suggestions();
     }
 
     pub fn refresh_suggestions(&mut self) {
+        if self.suggestions_disabled() {
+            self.suggestions.clear();
+            return;
+        }
         self.suggestions = self.dict.suggest(&self.current_word, self.prev_word.as_deref());
     }
 
@@ -389,7 +428,7 @@ impl KeyboardState {
                     self.fire_key(layout, ki, lp, ev.t, &mut cmds);
                 }
 
-                let weights = if self.page == Page::Alpha && !self.current_word.is_empty() {
+                let weights = if !self.suggestions_disabled() && self.page == Page::Alpha && !self.current_word.is_empty() {
                     self.dict.next_char_weights(&self.current_word)
                 } else {
                     [0.0; 26]
@@ -411,6 +450,7 @@ impl KeyboardState {
                         cmds.push(ImeCmd::PlaySound(sk));
                     }
                     if self.settings.glide_typing
+                        && !self.suggestions_disabled()
                         && self.page == Page::Alpha
                         && layout.keys.get(ki).is_some_and(|k| matches!(&k.action, KeyAction::Char(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()))
                     {
@@ -686,9 +726,13 @@ impl KeyboardState {
         if self.settings.sound {
             cmds.push(ImeCmd::PlaySound(SoundKind::Standard));
         }
-        self.dict.learn(top_raw, self.prev_word.as_deref());
-        cmds.push(ImeCmd::PersistDict);
-        self.prev_word = Some(top_raw.clone());
+        if !self.learning_disabled() {
+            self.dict.learn(top_raw, self.prev_word.as_deref());
+            cmds.push(ImeCmd::PersistDict);
+            self.prev_word = Some(top_raw.clone());
+        } else {
+            self.prev_word = None;
+        }
         self.current_word.clear();
         self.last_glide_chars = top.chars().count();
         self.last_committed_alnum = true;
@@ -717,9 +761,13 @@ impl KeyboardState {
         if self.settings.sound {
             cmds.push(ImeCmd::PlaySound(SoundKind::Standard));
         }
-        self.dict.learn(&word, self.prev_word.as_deref());
-        cmds.push(ImeCmd::PersistDict);
-        self.prev_word = Some(word);
+        if !self.learning_disabled() {
+            self.dict.learn(&word, self.prev_word.as_deref());
+            cmds.push(ImeCmd::PersistDict);
+            self.prev_word = Some(word);
+        } else {
+            self.prev_word = None;
+        }
         self.current_word.clear();
         self.last_glide_chars = 0;
         self.last_committed_alnum = trailing.is_empty();
@@ -776,6 +824,7 @@ impl KeyboardState {
             KeyAction::Space => {
                 // Gboard double-space for period.
                 let double_space = self.settings.double_space_period
+                    && !self.suggestions_disabled()
                     && self.last_space_tap.is_some_and(|t| now.duration_since(t) <= Duration::from_millis(DOUBLE_TAP_MS))
                     && self.current_word.is_empty()
                     && self.last_committed_alnum;
@@ -784,7 +833,7 @@ impl KeyboardState {
                     cmds.push(ImeCmd::Commit(". ".into()));
                     self.last_space_tap = None;
                     self.last_committed_alnum = false;
-                    if self.settings.auto_cap && self.shift != ShiftMode::CapsLock {
+                    if self.auto_cap_enabled() && self.shift != ShiftMode::CapsLock {
                         self.shift = ShiftMode::Once;
                     }
                 } else {
@@ -792,7 +841,7 @@ impl KeyboardState {
                     self.commit_boundary_word(cmds);
                     cmds.push(ImeCmd::Commit(" ".into()));
                     self.last_space_tap = if had_word || self.last_committed_alnum { Some(now) } else { None };
-                    if self.page != Page::Alpha {
+                    if self.page != Page::Alpha && (self.input_flags & INPUT_FLAG_NUMERIC) == 0 {
                         self.page = Page::Alpha;
                     }
                 }
@@ -803,7 +852,7 @@ impl KeyboardState {
                 cmds.push(ImeCmd::EnterAction);
                 self.last_space_tap = None;
                 self.last_committed_alnum = false;
-                if self.settings.auto_cap && self.shift != ShiftMode::CapsLock {
+                if self.auto_cap_enabled() && self.shift != ShiftMode::CapsLock {
                     self.shift = ShiftMode::Once;
                 }
                 self.refresh_suggestions();
@@ -820,6 +869,11 @@ impl KeyboardState {
     }
 
     fn commit_boundary_word(&mut self, cmds: &mut Vec<ImeCmd>) {
+        if self.learning_disabled() {
+            self.current_word.clear();
+            self.prev_word = None;
+            return;
+        }
         if self.current_word.chars().count() >= 2 {
             let w = std::mem::take(&mut self.current_word);
             self.dict.learn(&w, self.prev_word.as_deref());
@@ -943,7 +997,7 @@ mod tests {
     fn typing_and_suggestion_completion_learns_words() {
         let mut st = KeyboardState::new(Settings::default(), LocalDict::default(), ClipboardStore::default(), RecentEmoji::default());
         st.dict.learn("keyboard", None);
-        st.on_start_input(0, "");
+        st.on_start_input(0, 0, "");
         let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, st.settings, st.page, st.shift, st.enter);
         let t0 = Instant::now();
         // Tap 'k' (key index 17: 10 in row0 + 7 in row1)
@@ -959,7 +1013,7 @@ mod tests {
     #[test]
     fn long_press_top_row_inserts_digit() {
         let mut st = KeyboardState::new(Settings::default(), LocalDict::default(), ClipboardStore::default(), RecentEmoji::default());
-        st.on_start_input(0, "abc ");
+        st.on_start_input(0, 0, "abc ");
         let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, st.settings, st.page, st.shift, st.enter);
         let q = lay.keys[0].rect;
         let t0 = Instant::now();
@@ -974,7 +1028,7 @@ mod tests {
     #[test]
     fn window_hidden_clears_timers_and_active_touches() {
         let mut st = KeyboardState::new(Settings::default(), LocalDict::default(), ClipboardStore::default(), RecentEmoji::default());
-        st.on_start_input(0, "");
+        st.on_start_input(0, 0, "");
         let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, st.settings, st.page, st.shift, st.enter);
         let q = lay.keys[0].rect;
         let t0 = Instant::now();
@@ -983,5 +1037,47 @@ mod tests {
         st.on_window_hidden();
         assert_eq!(st.next_timer_ms(Some(&lay), t0), None);
         assert!(st.pressed_keys().is_empty());
+    }
+
+    #[test]
+    fn password_field_disables_autocap_suggestions_and_learning() {
+        let mut st = KeyboardState::new(Settings::default(), LocalDict::default(), ClipboardStore::default(), RecentEmoji::default());
+        st.dict.learn("secret", None);
+        let flags = INPUT_FLAG_NO_LEARNING | INPUT_FLAG_NO_SUGGESTIONS | INPUT_FLAG_NO_AUTO_CAP;
+        st.on_start_input(0, flags, "");
+        assert_eq!(st.shift, ShiftMode::Lower);
+        assert!(st.suggestions.is_empty());
+
+        let lay = KeyLayout::build(1080.0, 780.0, 3.0, 0.0, st.settings, st.page, st.shift, st.enter);
+        let t0 = Instant::now();
+        // Tap 'q' (key index 0) twice then space — must commit lowercase 'q' and never learn or suggest.
+        let q = lay.keys[0].rect;
+        let qx = q.0 + q.2 * 0.5;
+        let qy = q.1 + q.3 * 0.5;
+        st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Down, x: qx, y: qy, t: t0 });
+        let c1 = st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Up, x: qx, y: qy, t: t0 + Duration::from_millis(30) });
+        assert!(c1.contains(&ImeCmd::Commit("q".into())));
+        assert!(st.suggestions.is_empty());
+
+        st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Down, x: qx, y: qy, t: t0 + Duration::from_millis(60) });
+        let _ = st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Up, x: qx, y: qy, t: t0 + Duration::from_millis(90) });
+
+        let space = lay.keys.iter().find(|k| k.action == KeyAction::Space).unwrap().rect;
+        let sx = space.0 + space.2 * 0.5;
+        let sy = space.1 + space.3 * 0.5;
+        st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Down, x: sx, y: sy, t: t0 + Duration::from_millis(120) });
+        let c_sp = st.pointer(&lay, PointerEvent { id: 0, kind: TouchKind::Up, x: sx, y: sy, t: t0 + Duration::from_millis(150) });
+        assert!(!c_sp.contains(&ImeCmd::PersistDict));
+        assert!(!st.dict.to_text().contains("qq"));
+    }
+
+    #[test]
+    fn numeric_field_opens_symbol_number_page() {
+        let mut st = KeyboardState::new(Settings::default(), LocalDict::default(), ClipboardStore::default(), RecentEmoji::default());
+        let flags = INPUT_FLAG_NUMERIC | INPUT_FLAG_NO_SUGGESTIONS | INPUT_FLAG_NO_AUTO_CAP;
+        st.on_start_input(6, flags, "");
+        assert_eq!(st.page, Page::Sym1);
+        assert_eq!(st.shift, ShiftMode::Lower);
+        assert!(st.suggestions.is_empty());
     }
 }

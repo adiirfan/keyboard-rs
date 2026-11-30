@@ -42,6 +42,7 @@ enum Msg {
     WindowHidden,
     StartInput {
         ime_action: i32,
+        input_flags: u32,
         before_cursor: String,
     },
     Touch(PointerEvent),
@@ -196,13 +197,13 @@ fn gl_thread(vm: JavaVM, queue: Arc<(Mutex<VecDeque<Msg>>, Condvar)>) {
                     state.on_window_hidden();
                     dirty = false;
                 }
-                Msg::StartInput { ime_action, before_cursor } => {
+                Msg::StartInput { ime_action, input_flags, before_cursor } => {
                     let settings = std::fs::read_to_string(data_dir.join("settings.txt"))
                         .map(|t| Settings::from_text(&t))
                         .unwrap_or(state.settings);
                     state.settings = settings;
                     holo::set_accent(settings.accent.rgb());
-                    state.on_start_input(ime_action, &before_cursor);
+                    state.on_start_input(ime_action, input_flags, &before_cursor);
                     dirty = true;
                 }
                 Msg::Touch(ev) => {
@@ -509,11 +510,12 @@ pub extern "system" fn Java_dev_keyboardrs_app_HoloImeService_nativeStartInput<'
     mut unowned_env: EnvUnowned<'l>,
     _class: JClass<'l>,
     ime_action: jint,
+    input_flags: jint,
     before_cursor: JString<'l>,
 ) {
     let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
         let before: String = before_cursor.mutf8_chars(env)?.into();
-        send(Msg::StartInput { ime_action, before_cursor: before });
+        send(Msg::StartInput { ime_action, input_flags: input_flags as u32, before_cursor: before });
         Ok(())
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>();
